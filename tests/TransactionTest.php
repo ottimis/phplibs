@@ -48,39 +48,41 @@ final class TxFakeDb implements DatabaseInterface, TransactionAwareInterface
     public bool $commitFails = false;
     private string $lastError = '';
     private string $lastErrno = '';
+    private string $lastState = '';
 
     public function query(string $sql): mixed
     {
-        $this->guardQuery($sql);
-        $this->queries++;
-        $error = null;
-        if (str_contains($sql, 'DEADLOCK')) {
-            $this->pending = [];
-            $this->inTx = false;               // server-side rollback
-            $error = ['Deadlock found when trying to get lock; try restarting transaction', 1213];
-        } elseif (str_contains($sql, 'FAIL')) {
-            $error = ["Duplicate entry 'FAIL-value' for key 'items.code'", 1062];
-        }
-        if ($error !== null) {
-            [$this->lastError, $errno] = $error;
-            $this->lastErrno = (string)$errno;
-            if ($this->isManaged()) {
-                $this->markRollbackOnly('a query failed');
-                throw DbQueryException::fromError($this->lastError, (string)$errno, '', sql: $sql);
+        // same execution path as the real drivers
+        return $this->runStatement($sql, function () use ($sql) {
+            $this->queries++;
+            $error = null;
+            if (str_contains($sql, 'DEADLOCK')) {
+                $this->pending = [];
+                $this->inTx = false;               // server-side rollback
+                $error = ['Deadlock found when trying to get lock; try restarting transaction', 1213, '40001'];
+            } elseif (str_contains($sql, 'FAIL')) {
+                $error = ["Duplicate entry 'FAIL-value' for key 'items.code'", 1062, '23000'];
             }
-            if ($this->returnFalse) {
-                return false;
+            if ($error !== null) {
+                [$this->lastError, $errno, $this->lastState] = $error;
+                $this->lastErrno = (string)$errno;
+                if ($this->returnFalse) {
+                    return false;
+                }
+                throw new mysqli_sql_exception($this->lastError, $errno);
             }
-            throw new mysqli_sql_exception($this->lastError, $errno);
-        }
-        $this->lastError = '';
-        $this->lastErrno = '';
-        if ($this->inTx) {
-            $this->pending[] = $sql;
-        } else {
-            $this->committed[] = $sql;
-        }
-        return true;
+            $this->lastError = $this->lastErrno = $this->lastState = '';
+            if ($this->inTx) {
+                $this->pending[] = $sql;
+            } else {
+                $this->committed[] = $sql;
+            }
+            return true;
+        });
+    }
+    protected function serverEndedTransaction(string $driverCode, string $sqlState): bool
+    {
+        return $driverCode === '1213';
     }
     protected function realBegin(): void
     {
@@ -110,7 +112,7 @@ final class TxFakeDb implements DatabaseInterface, TransactionAwareInterface
         $this->pending = [];
         $this->inTx = false;
     }
-    public function lastErrorCodes(): array { return [$this->lastErrno, '']; }
+    public function lastErrorCodes(): array { return [$this->lastErrno, $this->lastState]; }
     public function fetchassoc(mixed $result = null): array|false|null { return null; }
     public function fetcharray(mixed $result = null): false|array|null { return null; }
     public function fetchobject(mixed $result = null): object|false|null { return null; }
@@ -189,7 +191,7 @@ check('second write fails: columns', $e?->getColumns(), ['code']);
 check('second write fails: driver code', $e?->getDriverCode(), '1062');
 check('second write fails: no previous', $e?->getPrevious(), null);
 check('second write fails: no value in message', str_contains((string)$e?->getMessage(), 'FAIL-value'), false);
-check('second write fails: identifier kept', str_contains((string)$e?->getMessage(), "for key 'items.code'"), true);
+check('second write fails: description from codes', str_contains((string)$e?->getMessage(), '[1062] duplicate entry'), true);
 check('second write fails: nothing committed', $db->committed, []);
 check('second write fails: 1 BEGIN / 0 COMMIT / 1 ROLLBACK', [$db->begins, $db->commits, $db->rollbacks], [1, 0, 1]);
 
@@ -329,7 +331,25 @@ $e = caught(fn() => $u->transaction(function (Utils $u) {
 }));
 check('deadlock: transaction() throws', $e instanceof DbQueryException, true);
 check('deadlock: no write persisted in autocommit', $db->committed, []);
-check('deadlock: message describes the deadlock without values', DbQueryException::sanitize('Deadlock found when trying to get lock; try restarting transaction'), 'deadlock found, transaction rolled back by the server');
+check('deadlock: description from codes', DbQueryException::describeError('40001', '1213'), 'deadlock found, transaction rolled back by the server');
+
+// --- 8c-bis. deadlock in a LEGACY transaction, then transaction() (Codex P1) ---
+$db = new TxFakeDb();
+$u = txUtils($ref, $db);
+$u->startTransaction();
+$u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'L0']);
+$res = $u->upsert(UPSERT_MODE::UPDATE, 'items', ['code' => 'DEADLOCK'], ['id' => 1]);
+check('legacy deadlock: legacy behaviour unchanged (success 0, no exception)', $res['success'], 0);
+check('legacy deadlock: connection no longer considers the transaction open', $db->inTransaction(), false);
+$e = caught(fn() => $u->transaction(function (Utils $u) {
+    $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'M1']);
+    throw new RuntimeException('fail after write');
+}));
+check('legacy deadlock: transaction() opened its own BEGIN', $db->begins, 2);
+check('legacy deadlock: its write was rolled back, not autocommitted', in_array("INSERT INTO items (code) VALUES ('M1') ON DUPLICATE KEY UPDATE code='M1'", $db->committed, true), false);
+$u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'L1']);
+$u->commitTransaction();
+check('legacy deadlock: legacy code goes on as before (autocommit)', count($db->committed), 1);
 
 // --- 8d. transaction() inside a LEGACY transaction joins it ---
 $db = new TxFakeDb();

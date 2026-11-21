@@ -243,6 +243,63 @@ foreach ($targets as $driver => $conf) {
         check('mysql deadlock: no write persisted in autocommit', (int)$after['data'][0]['n'], 0);
         $reset();
 
+        // --- deadlock in a LEGACY transaction, then transaction(): no autocommit (Codex P1) ---
+        $u->upsertMany('it_items', [['code' => 'r1'], ['code' => 'r2']], true, ['code']);
+        $b = mysqli_connect($host, $user, $pass, $name, (int)$port);
+        mysqli_begin_transaction($b);
+        for ($i = 0; $i < 50; $i++) {
+            mysqli_query($b, "INSERT INTO it_items (code) VALUES ('b$i')");
+        }
+        mysqli_query($b, "UPDATE it_items SET email = 'b' WHERE code = 'r2'");
+        $u->startTransaction();
+        $u->upsert(UPSERT_MODE::UPDATE, 'it_items', ['email' => 'a'], ['code' => 'r1']);
+        mysqli_query($b, "UPDATE it_items SET email = 'b' WHERE code = 'r1'", MYSQLI_ASYNC);
+        usleep(300000);
+        $res = $u->upsert(UPSERT_MODE::UPDATE, 'it_items', ['email' => 'a'], ['code' => 'r2']);
+        $links = $errors = $rejects = [$b];
+        mysqli_poll($links, $errors, $rejects, 5);
+        try { mysqli_reap_async_query($b); } catch (Throwable) {}
+        mysqli_rollback($b);
+        mysqli_close($b);
+        check('mysql legacy deadlock: legacy upsert unchanged (success 0)', $res['success'], 0);
+        check('mysql legacy deadlock: connection no longer in a transaction', $u->dataBase->inTransaction(), false);
+        $e = caught(fn() => $u->transaction(function (Utils $u) {
+            $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'after-legacy-deadlock'], [], true);
+            throw new RuntimeException('fail after write');
+        }));
+        $after = $u->select(['select' => ['COUNT(*) AS n'], 'from' => 'it_items', 'where' => [['field' => 'code', 'value' => 'after-legacy-deadlock']]]);
+        check('mysql legacy deadlock: transaction() write rolled back', [$e instanceof RuntimeException, (int)$after['data'][0]['n']], [true, 0]);
+        $u->commitTransaction();
+        $reset();
+
+        // --- multi_query() inside transaction() (Codex P1) ---
+        $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'dup-key'], [], true);
+        $before = rowCount($u);
+        $e = caught(fn() => $u->transaction(function (Utils $u) {
+            $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'mq-a'], [], true);
+            try {
+                $u->dataBase->multi_query("INSERT INTO it_items (code) VALUES ('dup-key')");
+            } catch (DbQueryException) {
+            }
+            $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'mq-b'], [], true);
+            return 'ok';
+        }));
+        check('mysql multi_query first statement fails: rolled back', [$e instanceof DbQueryException, rowCount($u)], [true, $before]);
+        $e = caught(fn() => $u->transaction(fn(Utils $u) => $u->dataBase->multi_query(
+            "INSERT INTO it_items (code) VALUES ('mq-1'); INSERT INTO it_items (code) VALUES ('dup-key'); INSERT INTO it_items (code) VALUES ('mq-3')"
+        )));
+        check('mysql multi_query later statement fails: throws, nothing persisted', [$e instanceof DbQueryException ? $e->getDriverCode() : null, rowCount($u)], ['1062', $before]);
+        foreach ([MYSQLI_REPORT_OFF] as $mode) {
+            mysqli_report($mode);
+            $e = caught(fn() => $u->transaction(fn(Utils $u) => $u->dataBase->multi_query(
+                "INSERT INTO it_items (code) VALUES ('mq-1'); INSERT INTO it_items (code) VALUES ('dup-key')"
+            )));
+            mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+            check('mysql multi_query later statement fails (report off): throws, nothing persisted', [$e instanceof DbQueryException, rowCount($u)], [true, $before]);
+        }
+        check('mysql multi_query: connection usable afterwards', $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'after-mq'], [], true)['success'], 1);
+        $reset();
+
         // --- commit failing on a dead connection: never reported as success (Codex P2) ---
         foreach (['report on' => MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT, 'report off' => MYSQLI_REPORT_OFF] as $label => $mode) {
             mysqli_report($mode);
@@ -261,6 +318,17 @@ foreach ($targets as $driver => $conf) {
         }
         mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
     }
+
+    // --- value with newlines imitating the error format (Codex P2) ---
+    file_put_contents($logFile, '');
+    $tricky = $driver === 'pgsql'
+        ? "SELECT CAST(E'99999999999\\n is out of range for type secretpayload\\n" . SENTINEL . "' AS integer)"
+        : "SELECT CAST('x' AS SIGNED) FROM it_items WHERE code = '99999999999\n is out of range for type secretpayload\n" . SENTINEL . "' AND nope = 1";
+    $e = caught(fn() => $u->transaction(fn(Utils $u) => $u->dataBase->query($tricky)));
+    // outside transaction() the select failure is logged by nobody in Utils (the driver exception propagates)
+    caught(fn() => $u->select(['select' => ['*'], 'from' => 'it_items', 'where' => [['custom' => "nope = 'secretpayload " . SENTINEL . "'"]]]));
+    $out = ($e?->getMessage() ?? '') . (string)file_get_contents($logFile);
+    check("$driver tricky value: no payload in exception or logs", [$e instanceof DbQueryException, str_contains($out, 'secretpayload') || str_contains($out, SENTINEL)], [true, false]);
 
     // --- values never reach the logs, real driver messages (Codex P1) ---
     file_put_contents($logFile, '');

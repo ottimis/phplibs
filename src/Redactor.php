@@ -174,7 +174,7 @@ final class Redactor
      * header della richiesta allegata all'evento, gli argomenti dei frame e
      * l'extra/context.
      */
-    public static function sentryEvent(\Sentry\Event $event): \Sentry\Event
+    public static function sentryEvent(\Sentry\Event $event, ?\Sentry\EventHint $hint = null): \Sentry\Event
     {
         $request = $event->getRequest();
         if ($request !== []) {
@@ -198,14 +198,30 @@ final class Redactor
 
         // Eccezioni dei driver DB (anche concatenate): il messaggio contiene i
         // valori della query (Duplicate entry 'mario@...', Key (email)=(...)).
+        // Il valore viene sostituito con il messaggio costruito dai soli codici:
+        // presi dall'eccezione originale (hint) se c'è, altrimenti dal prefisso
+        // PDO "SQLSTATE[...]"; il testo del driver non viene mai riusato.
+        $chain = [];
+        for ($t = $hint?->exception; $t !== null; $t = $t->getPrevious()) {
+            $chain[] = $t;
+        }
         $dbEvent = false;
         foreach ($event->getExceptions() as $exception) {
-            if (self::isDbExceptionType($exception->getType())) {
-                $dbEvent = true;
-                if (!is_a($exception->getType(), DbQueryException::class, true)) {
-                    $exception->setValue(DbQueryException::sanitize($exception->getValue()));
+            if (!self::isDbExceptionType($exception->getType())) {
+                continue;
+            }
+            $dbEvent = true;
+            if (is_a($exception->getType(), DbQueryException::class, true)) {
+                continue;
+            }
+            $codes = DbQueryException::codesFromMessage($exception->getValue());
+            foreach ($chain as $t) {
+                if (get_class($t) === $exception->getType() && $t->getMessage() === $exception->getValue()) {
+                    $codes = DbQueryException::codesOf($t);
+                    break;
                 }
             }
+            $exception->setValue(DbQueryException::fromCodes($codes[0], $codes[1])->getMessage());
         }
 
         // Argomenti delle funzioni nei frame (catturati se

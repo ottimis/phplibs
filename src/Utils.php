@@ -151,8 +151,8 @@ class Utils
     }
 
     /**
-     * Logga una query fallita SENZA valori (operazione, tabella, colonne, codice e
-     * messaggio ripulito del driver) e restituisce l'eccezione corrispondente.
+     * Logga una query fallita SENZA valori (operazione, tabella, colonne,
+     * codici e descrizione fissa dai codici) e restituisce l'eccezione.
      * La query completa va nei log solo con Env::isLocal().
      *
      * @param Throwable|string $error eccezione del driver o messaggio di $db->error()
@@ -166,7 +166,7 @@ class Utils
             [$driverCode, $sqlState] = method_exists($this->dataBase, 'lastErrorCodes')
                 ? $this->dataBase->lastErrorCodes()
                 : ['', ''];
-            $e = DbQueryException::fromError($error, $driverCode, $sqlState, $operation, $table, $columns, $sql);
+            $e = DbQueryException::fromCodes($driverCode, $sqlState, $operation, $table, $columns, $sql);
         }
 
         $data = [
@@ -337,7 +337,7 @@ class Utils
 
         $columns = $this->upsertManyColumns($rows, $chunkSize);
         if (is_string($columns)) {
-            $e = new DbQueryException('UPSERT_MANY', $table, driverMessage: $columns);
+            $e = new DbQueryException('UPSERT_MANY', $table, detail: $columns);
             $this->Log->error($e->getMessage(), "DBSQL");
             if ($this->throwsOnFailure(true)) {
                 $this->doomManaged();

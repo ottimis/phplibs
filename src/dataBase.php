@@ -154,36 +154,59 @@ class dataBase implements DatabaseInterface, TransactionAwareInterface
     }
 
     /**
+     * Errori con cui MySQL/MariaDB ha già annullato l'intera transazione:
+     * deadlock (SQLSTATE 40001, errno 1213), connessione persa o chiusa dal
+     * server, lock wait timeout (1205) solo se innodb_rollback_on_timeout è ON
+     * (di default annulla solo lo statement).
+     */
+    protected function serverEndedTransaction(string $driverCode, string $sqlState): bool
+    {
+        if (str_starts_with($sqlState, '40') || str_starts_with($sqlState, '08')) {
+            return true;
+        }
+        if (in_array($driverCode, ['1213', '1927', '2006', '2013', '2055', '4031'], true)) {
+            return true;
+        }
+        if ($driverCode === '1205') {
+            return $this->rollbackOnTimeout();
+        }
+        return false;
+    }
+
+    private ?bool $rollbackOnTimeout = null;
+
+    private function rollbackOnTimeout(): bool
+    {
+        if ($this->rollbackOnTimeout === null) {
+            try {
+                $r = mysqli_query($this->conn, 'SELECT @@innodb_rollback_on_timeout AS v');
+                $row = $r instanceof mysqli_result ? mysqli_fetch_assoc($r) : null;
+                // Non determinabile (connessione in errore): la transazione non è affidabile
+                $this->rollbackOnTimeout = $row === null ? true : (bool)(int)$row['v'];
+            } catch (\Throwable) {
+                return true;
+            }
+        }
+        return $this->rollbackOnTimeout;
+    }
+
+    /**
      * Performs a query on the database and return mysqli_query() result
      *
-     * Dentro Utils::transaction() una query fallita lancia DbQueryException
-     * (anche con mysqli_report spento) e condanna la transazione; con una
-     * transazione condannata ogni query viene rifiutata.
+     * Passa da runStatement(): dentro Utils::transaction() un errore lancia
+     * DbQueryException e condanna la transazione; fuori, esito invariato.
      *
      * @param string $sql
      * @return mysqli_result|bool
      */
     public function query(string $sql): mysqli_result|bool
     {
-        $this->guardQuery($sql);
-        if (!$this->isManaged()) {
-            $this->result = mysqli_query($this->conn, $sql);
-            return $this->result;
-        }
-
         try {
-            $this->result = mysqli_query($this->conn, $sql);
-        } catch (\mysqli_sql_exception $e) {
+            return $this->result = $this->runStatement($sql, fn() => mysqli_query($this->conn, $sql));
+        } catch (\Throwable $e) {
             $this->result = false;
-            $this->markRollbackOnly('a query failed');
-            throw DbQueryException::fromThrowable($e, sql: $sql);
+            throw $e;
         }
-        if ($this->result === false) {
-            [$code, $state] = $this->lastErrorCodes();
-            $this->markRollbackOnly('a query failed');
-            throw DbQueryException::fromError($this->error(), $code, $state, sql: $sql);
-        }
-        return $this->result;
     }
 
     /**
@@ -200,13 +223,30 @@ class dataBase implements DatabaseInterface, TransactionAwareInterface
     /**
      * Performs a multi query on the database and return mysqli_multi_query() result
      *
+     * Passa da runStatement() come query(). Dentro Utils::transaction() legge
+     * tutti i risultati e controlla OGNI statement (mysqli segnala nel valore
+     * di ritorno solo l'errore del primo): uno statement fallito lancia e
+     * condanna la transazione. Fuori da transaction() comportamento invariato.
+     *
      * @param string $sql
-     * @return object|bool
+     * @return bool
      */
     public function multi_query(string $sql): mysqli_result|bool
     {
-        $this->guardQuery($sql);
-        return mysqli_multi_query($this->conn, $sql);
+        return $this->runStatement($sql, function () use ($sql) {
+            $ok = mysqli_multi_query($this->conn, $sql);
+            if ($ok === false || !$this->isManaged()) {
+                return $ok;
+            }
+            do {
+                $r = mysqli_store_result($this->conn);
+                if ($r instanceof mysqli_result) {
+                    mysqli_free_result($r);
+                }
+            } while (mysqli_more_results($this->conn) && mysqli_next_result($this->conn));
+            // con mysqli_report spento next_result() restituisce false senza eccezione
+            return mysqli_errno($this->conn) === 0;
+        });
     }
 
     /**

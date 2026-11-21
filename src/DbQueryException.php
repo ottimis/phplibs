@@ -9,18 +9,70 @@ use Throwable;
  * Query fallita, lanciata dentro Utils::transaction() (e, con DB_STRICT_WRITES,
  * da upsert()/upsertMany() anche fuori).
  *
- * Il messaggio contiene operazione, tabella, nomi delle colonne e codice del
- * driver, MAI i valori: finisce in Sentry e nei log. Per lo stesso motivo non
- * concatena l'eccezione originale del driver (`previous`): il suo messaggio
- * contiene i valori (`Duplicate entry 'mario@example.com' ...`) e Sentry invia
+ * Il messaggio è costruito SOLO da metadati affidabili: operazione, tabella e
+ * colonne (dal chiamante, o dall'inizio della query), SQLSTATE e codice del
+ * driver, e una descrizione presa da tabelle fisse indicizzate da quei codici.
+ * Il testo dell'errore del driver non viene mai letto né copiato: contiene i
+ * valori (`Duplicate entry 'mario@example.com'`, `Key (email)=(...)`) e
+ * nessuna analisi del testo libero è affidabile (a capo, apici, testo che
+ * imita il formato). Per lo stesso motivo nessuna `previous`: Sentry invia
  * anche le eccezioni concatenate.
  */
 class DbQueryException extends RuntimeException
 {
+    /** Errno MySQL/MariaDB → descrizione fissa. */
+    private const array MYSQL_ERRNO_TEXT = [
+        1048 => 'column cannot be null',
+        1054 => 'unknown column',
+        1062 => 'duplicate entry',
+        1064 => 'SQL syntax error',
+        1146 => 'table does not exist',
+        1205 => 'lock wait timeout exceeded',
+        1213 => 'deadlock found, transaction rolled back by the server',
+        1264 => 'out of range value',
+        1292 => 'incorrect value',
+        1364 => 'field has no default value',
+        1366 => 'incorrect value',
+        1406 => 'data too long for column',
+        1451 => 'foreign key constraint fails (parent row)',
+        1452 => 'foreign key constraint fails (child row)',
+        1690 => 'value out of range',
+        1927 => 'connection was killed',
+        2006 => 'server has gone away',
+        2013 => 'lost connection to server',
+        3819 => 'check constraint violated',
+        4025 => 'check constraint violated',
+        4031 => 'disconnected by the server (inactivity)',
+    ];
 
+    /** SQLSTATE → descrizione fissa (prima il codice esatto, poi la classe). */
+    private const array SQLSTATE_TEXT = [
+        '23505' => 'unique violation', '23502' => 'not-null violation', '23503' => 'foreign key violation',
+        '23514' => 'check violation', '40001' => 'serialization failure', '40P01' => 'deadlock detected',
+        '42S02' => 'table not found', '42S22' => 'column not found', '42601' => 'syntax error',
+        '42703' => 'undefined column', '42P01' => 'undefined table', '22001' => 'string data right truncation',
+        '22P02' => 'invalid text representation', '22003' => 'numeric value out of range',
+        '22007' => 'invalid datetime format', '22012' => 'division by zero', '25P02' => 'transaction aborted',
+        '57014' => 'query canceled', '57P01' => 'server shutdown',
+        '08' => 'connection exception', '0A' => 'feature not supported', '21' => 'cardinality violation',
+        '22' => 'data exception', '23' => 'integrity constraint violation', '25' => 'invalid transaction state',
+        '28' => 'invalid authorization', '3D' => 'invalid catalog name', '3F' => 'invalid schema name',
+        '40' => 'transaction rollback', '42' => 'syntax error or access rule violation',
+        '53' => 'insufficient resources', '54' => 'program limit exceeded',
+        '55' => 'object not in prerequisite state', '57' => 'operator intervention',
+        '58' => 'system error', 'HY' => 'general error', 'XX' => 'internal error',
+    ];
+
+    /** Prime parole ammesse come operazione: qualsiasi altra diventa QUERY. */
+    private const array VERBS = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'MERGE', 'CREATE', 'ALTER',
+        'DROP', 'TRUNCATE', 'CALL', 'SET', 'LOCK', 'UNLOCK', 'GRANT', 'REVOKE', 'SHOW', 'EXPLAIN', 'BEGIN',
+        'START', 'COMMIT', 'ROLLBACK', 'SAVEPOINT', 'RELEASE', 'COPY', 'VACUUM', 'ANALYZE', 'DO'];
+
+    private readonly string $description;
 
     /**
-     * @param list<string> $columns
+     * @param list<string> $columns nomi di colonna dal codice dell'applicazione
+     * @param string $detail testo scritto dalla libreria (mai dal driver); vuoto = descrizione dai codici
      */
     public function __construct(
         private readonly string $operation,
@@ -28,9 +80,10 @@ class DbQueryException extends RuntimeException
         private readonly array $columns = [],
         private readonly string $driverCode = '',
         private readonly string $sqlState = '',
-        private readonly string $driverMessage = '',
+        string $detail = '',
     ) {
-        parent::__construct(self::buildMessage($operation, $table, $columns, $driverCode, $sqlState, $driverMessage));
+        $this->description = $detail !== '' ? $detail : self::describeError($sqlState, $driverCode);
+        parent::__construct(self::buildMessage($operation, $table, $columns, $driverCode, $sqlState, $this->description));
     }
 
     public function getOperation(): string
@@ -59,16 +112,16 @@ class DbQueryException extends RuntimeException
         return $this->sqlState;
     }
 
-    /** Messaggio del driver già ripulito dai valori. */
-    public function getDriverMessage(): string
+    /** Descrizione fissa dell'errore (dai codici) o testo della libreria. */
+    public function getDescription(): string
     {
-        return $this->driverMessage;
+        return $this->description;
     }
 
     /**
-     * Da un'eccezione del driver (mysqli_sql_exception, PDOException, ...).
-     * Se $operation/$table sono vuoti vengono dedotti da $sql con describe()
-     * (solo dall'inizio della query, mai da dove possono stare valori).
+     * Da un'eccezione del driver (mysqli_sql_exception, PDOException, ...): se
+     * ne leggono solo i codici. Se $operation/$table sono vuoti vengono dedotti
+     * da $sql con describe(). Una DbQueryException viene arricchita.
      *
      * @param list<string> $columns
      */
@@ -81,30 +134,22 @@ class DbQueryException extends RuntimeException
                 $columns !== [] ? $columns : $e->columns,
                 $e->driverCode,
                 $e->sqlState,
-                $e->driverMessage,
+                $e->description,
             );
         }
 
         [$code, $state] = self::codesOf($e);
-        [$op, $tbl] = self::describe($sql);
 
-        return new self(
-            $operation !== '' ? $operation : $op,
-            $table !== '' ? $table : $tbl,
-            $columns,
-            $code,
-            $state,
-            self::sanitize($e->getMessage(), $state, $code),
-        );
+        return self::fromCodes($code, $state, $operation, $table, $columns, $sql);
     }
 
     /**
-     * Da un errore riportato senza eccezione (query() che restituisce false,
-     * es. con mysqli_report(MYSQLI_REPORT_OFF)).
+     * Da codici già noti (es. errore riportato con false invece che con
+     * un'eccezione, mysqli_report spento).
      *
      * @param list<string> $columns
      */
-    public static function fromError(string $rawMessage, string $driverCode = '', string $sqlState = '', string $operation = '', string $table = '', array $columns = [], string $sql = ''): self
+    public static function fromCodes(string $driverCode, string $sqlState, string $operation = '', string $table = '', array $columns = [], string $sql = ''): self
     {
         [$op, $tbl] = self::describe($sql);
 
@@ -114,139 +159,65 @@ class DbQueryException extends RuntimeException
             $columns,
             $driverCode,
             $sqlState,
-            self::sanitize($rawMessage, $sqlState, $driverCode),
         );
     }
 
     /**
-     * Descrizione SENZA valori di un messaggio d'errore del driver.
-     *
-     * Allow-list, non pulizia: il testo del driver non viene mai copiato. Se il
-     * messaggio corrisponde per intero a un modello noto (MySQL/MariaDB,
-     * PostgreSQL) si restituisce un testo fisso con i soli identificatori
-     * (chiave, colonna, vincolo, tabella) estratti da posizioni che precedono i
-     * valori o che il server scrive per ultime; altrimenti la descrizione dello
-     * SQLSTATE. Un valore nel messaggio non può quindi finire nell'output,
-     * qualunque cosa contenga (apici, a capo, testo che imita il formato).
-     *
-     * $sqlState/$driverCode servono solo al fallback; se mancano lo SQLSTATE
-     * si legge dal prefisso PDO `SQLSTATE[xxxxx]`.
+     * Descrizione fissa di un errore dai soli codici: errno MySQL/MariaDB,
+     * poi SQLSTATE esatto, poi classe SQLSTATE, poi "database error".
      */
-    public static function sanitize(string $message, string $sqlState = '', string $driverCode = ''): string
+    public static function describeError(string $sqlState, string $driverCode): string
     {
-        $text = $message;
-        // Prefisso PDO: "SQLSTATE[23505]: Unique violation: 7 ERROR:  testo"
-        //               "SQLSTATE[23000]: Integrity constraint violation: 1062 testo"
-        if (preg_match('/^SQLSTATE\[(\w{5})\]: [^:\n]{1,80}: (\d+) /', $text, $m)) {
-            $sqlState = $sqlState !== '' ? $sqlState : $m[1];
-            $text = substr($text, strlen($m[0]));
-        }
-        if (preg_match('/^\s*(?:ERROR|FATAL):\s+/', $text, $m)) {
-            // PostgreSQL: il messaggio primario è la prima riga; DETAIL/LINE seguono
-            $first = strtok(substr($text, strlen($m[0])), "\n");
-            $described = self::matchTemplates(self::PG_TEMPLATES, $first === false ? '' : rtrim($first));
-        } else {
-            $described = self::matchTemplates(self::MYSQL_TEMPLATES, $text);
+        if (ctype_digit($driverCode) && isset(self::MYSQL_ERRNO_TEXT[(int)$driverCode])) {
+            return self::MYSQL_ERRNO_TEXT[(int)$driverCode];
         }
 
-        return $described ?? self::sqlStateText($sqlState);
-    }
-
-    /** Identificatore SQL semplice (niente spazi, apici, punteggiatura). */
-    private const string ID = '[A-Za-z_$][\w$]{0,63}';
-    /** Identificatore eventualmente qualificato (schema.tabella, tabella.indice). */
-    private const string QID = '[A-Za-z_$][\w$]{0,63}(?:\.[\w$]{1,64}){0,2}';
-
-    /**
-     * MySQL/MariaDB: messaggio intero, ancorato. Dove c'è un valore ('.*') il
-     * gruppo catturato viene DOPO ed è l'ultimo testo scritto dal server: il
-     * match greedy prende l'ultima occorrenza, cioè quella reale.
-     * Formato: regex => testo con %1, %2 per i gruppi.
-     */
-    private const array MYSQL_TEMPLATES = [
-        "/^Duplicate entry '.*' for key '(" . self::QID . ")'$/s" => "duplicate entry for key '%1'",
-        "/^Column '(" . self::ID . ")' cannot be null$/" => "column '%1' cannot be null",
-        "/^Unknown column '(" . self::QID . ")' in '[\w ]{1,32}'$/" => "unknown column '%1'",
-        "/^Table '(" . self::QID . ")' doesn't exist$/" => "table '%1' doesn't exist",
-        "/^Data too long for column '(" . self::ID . ")' at row \d+$/" => "data too long for column '%1'",
-        "/^Out of range value for column '(" . self::ID . ")' at row \d+$/" => "out of range value for column '%1'",
-        "/^Incorrect \w{1,20} value: '.*' for column (?:'|(?:`[\w$]{1,64}`\.){0,2}`)(" . self::ID . ")['`] at row \d+$/s" => "incorrect value for column '%1'",
-        "/^Field '(" . self::ID . ")' doesn't have a default value$/" => "field '%1' doesn't have a default value",
-        "/^Cannot add or update a child row: a foreign key constraint fails \(`[\w$]{1,64}`\.`[\w$]{1,64}`, CONSTRAINT `(" . self::ID . ")`/" => "foreign key constraint '%1' fails (child row)",
-        "/^Cannot delete or update a parent row: a foreign key constraint fails \(`[\w$]{1,64}`\.`[\w$]{1,64}`, CONSTRAINT `(" . self::ID . ")`/" => "foreign key constraint '%1' fails (parent row)",
-        "/^Check constraint '(" . self::ID . ")' is violated\.?$/" => "check constraint '%1' violated",
-        "/^Deadlock found when trying to get lock/" => "deadlock found, transaction rolled back by the server",
-        "/^Lock wait timeout exceeded/" => "lock wait timeout exceeded",
-        "/^You have an error in your SQL syntax/" => "SQL syntax error",
-        "/^MySQL server has gone away$/" => "server has gone away",
-        "/^Lost connection to (?:MySQL )?server/" => "lost connection to server",
-    ];
-
-    /**
-     * PostgreSQL: prima riga del messaggio. Ancorati per intero quando la riga
-     * non contiene valori; dove la riga contiene un valore si cattura solo ciò
-     * che lo precede e il testo restituito è fisso.
-     */
-    private const array PG_TEMPLATES = [
-        '/^duplicate key value violates unique constraint "(' . self::QID . ')"$/' => "duplicate key violates unique constraint '%1'",
-        '/^null value in column "(' . self::ID . ')" of relation "(' . self::QID . ')" violates not-null constraint$/' => "null value in column '%1' of '%2' violates not-null constraint",
-        '/^null value in column "(' . self::ID . ')" violates not-null constraint$/' => "null value in column '%1' violates not-null constraint",
-        '/^insert or update on table "(' . self::QID . ')" violates foreign key constraint "(' . self::QID . ')"$/' => "insert or update on '%1' violates foreign key constraint '%2'",
-        '/^update or delete on table "(' . self::QID . ')" violates foreign key constraint "(' . self::QID . ')" on table "(' . self::QID . ')"$/' => "update or delete on '%1' violates foreign key constraint '%2' on '%3'",
-        '/^new row for relation "(' . self::QID . ')" violates check constraint "(' . self::QID . ')"$/' => "new row for '%1' violates check constraint '%2'",
-        '/^column "(' . self::ID . ')" of relation "(' . self::QID . ')" does not exist$/' => "column '%1' of '%2' does not exist",
-        '/^column "(' . self::QID . ')" does not exist$/' => "column '%1' does not exist",
-        '/^relation "(' . self::QID . ')" does not exist$/' => "relation '%1' does not exist",
-        '/^value too long for type ([a-z ]{1,40}\(\d{1,6}\))$/' => 'value too long for type %1',
-        '/^invalid input syntax for type ([a-z ]{1,40}):/' => 'invalid input syntax for type %1',
-        '/^invalid input value for enum (' . self::QID . '):/' => "invalid input value for enum '%1'",
-        '/^value ".*" is out of range for type ([a-z ]{1,40})$/' => 'value out of range for type %1',
-        '/^numeric field overflow$/' => 'numeric field overflow',
-        '/^division by zero$/' => 'division by zero',
-        '/^syntax error at or near /' => 'syntax error',
-        '/^syntax error at end of input$/' => 'syntax error at end of input',
-        '/^deadlock detected$/' => 'deadlock detected, transaction rolled back by the server',
-        '/^could not serialize access due to (concurrent update|concurrent delete|read\/write dependencies among transactions)$/' => 'could not serialize access due to %1',
-        '/^current transaction is aborted, commands ignored until end of transaction block$/' => 'current transaction is aborted',
-        '/^canceling statement due to (statement timeout|lock timeout|user request)$/' => 'canceling statement due to %1',
-    ];
-
-    /** Descrizioni SQLSTATE (prima il codice esatto, poi la classe). */
-    private const array SQLSTATE_TEXT = [
-        '23505' => 'unique violation', '23502' => 'not-null violation', '23503' => 'foreign key violation',
-        '23514' => 'check violation', '40001' => 'serialization failure', '40P01' => 'deadlock detected',
-        '42S02' => 'table not found', '42S22' => 'column not found', '42601' => 'syntax error',
-        '42703' => 'undefined column', '42P01' => 'undefined table', '22001' => 'string data right truncation',
-        '22P02' => 'invalid text representation', '22003' => 'numeric value out of range',
-        '22007' => 'invalid datetime format', '25P02' => 'transaction aborted',
-        '08' => 'connection exception', '0A' => 'feature not supported', '21' => 'cardinality violation',
-        '22' => 'data exception', '23' => 'integrity constraint violation', '25' => 'invalid transaction state',
-        '28' => 'invalid authorization', '3D' => 'invalid catalog name', '3F' => 'invalid schema name',
-        '40' => 'transaction rollback', '42' => 'syntax error or access rule violation',
-        '53' => 'insufficient resources', '54' => 'program limit exceeded',
-        '55' => 'object not in prerequisite state', '57' => 'operator intervention',
-        '58' => 'system error', 'HY' => 'general error', 'XX' => 'internal error',
-    ];
-
-    private static function matchTemplates(array $templates, string $text): ?string
-    {
-        foreach ($templates as $regex => $format) {
-            if (preg_match($regex, $text, $m)) {
-                $out = $format;
-                for ($i = count($m) - 1; $i >= 1; $i--) {
-                    $out = str_replace('%' . $i, $m[$i], $out);
-                }
-                return $out;
-            }
-        }
-        return null;
-    }
-
-    private static function sqlStateText(string $sqlState): string
-    {
         return self::SQLSTATE_TEXT[$sqlState]
             ?? self::SQLSTATE_TEXT[substr($sqlState, 0, 2)]
             ?? 'database error';
+    }
+
+    /**
+     * [codice driver, SQLSTATE] di un'eccezione del driver.
+     *
+     * @return array{0: string, 1: string}
+     */
+    public static function codesOf(Throwable $e): array
+    {
+        if ($e instanceof self) {
+            return [$e->driverCode, $e->sqlState];
+        }
+        if ($e instanceof \mysqli_sql_exception) {
+            $state = (string)$e->getSqlState();
+            return [(string)$e->getCode(), $state === '00000' ? '' : $state];
+        }
+        if ($e instanceof \PDOException) {
+            if (is_array($e->errorInfo ?? null)) {
+                return [(string)($e->errorInfo[1] ?? ''), (string)($e->errorInfo[0] ?? '')];
+            }
+            return self::codesFromMessage($e->getMessage());
+        }
+        return [$e->getCode() ? (string)$e->getCode() : '', ''];
+    }
+
+    /**
+     * Codici dal prefisso che PDO antepone al messaggio
+     * ("SQLSTATE[23505]: Unique violation: 7 ..."), quando l'eccezione non è
+     * disponibile (es. evento Sentry). Si legge solo il prefisso ancorato,
+     * scritto da PDO prima di qualsiasi valore, e solo cifre/lettere: il
+     * risultato serve unicamente come chiave delle tabelle fisse.
+     *
+     * @return array{0: string, 1: string}
+     */
+    public static function codesFromMessage(string $message): array
+    {
+        if (preg_match('/^SQLSTATE\[([0-9A-Z]{5})\]: [^:\n]{1,80}: (\d{1,6}) /', $message, $m)) {
+            return [$m[2], $m[1]];
+        }
+        if (preg_match('/^SQLSTATE\[([0-9A-Z]{5})\]/', $message, $m)) {
+            return ['', $m[1]];
+        }
+        return ['', ''];
     }
 
     /**
@@ -259,11 +230,6 @@ class DbQueryException extends RuntimeException
             || $e instanceof \PDOException
             || $e instanceof self;
     }
-
-    /** Prime parole ammesse come operazione: qualsiasi altra diventa QUERY. */
-    private const array VERBS = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'MERGE', 'CREATE', 'ALTER',
-        'DROP', 'TRUNCATE', 'CALL', 'SET', 'LOCK', 'UNLOCK', 'GRANT', 'REVOKE', 'SHOW', 'EXPLAIN', 'BEGIN',
-        'START', 'COMMIT', 'ROLLBACK', 'SAVEPOINT', 'RELEASE', 'COPY', 'VACUUM', 'ANALYZE', 'DO'];
 
     /**
      * Operazione e tabella di una query, senza valori.
@@ -300,27 +266,8 @@ class DbQueryException extends RuntimeException
         return [$op, $table];
     }
 
-    /**
-     * @return array{0: string, 1: string} [codice driver, SQLSTATE]
-     */
-    private static function codesOf(Throwable $e): array
-    {
-        if ($e instanceof \mysqli_sql_exception) {
-            $state = (string)$e->getSqlState();
-            return [(string)$e->getCode(), $state === '00000' ? '' : $state];
-        }
-        if ($e instanceof \PDOException) {
-            $info = $e->errorInfo ?? null;
-            if (is_array($info)) {
-                return [(string)($info[1] ?? ''), (string)($info[0] ?? '')];
-            }
-            return ['', is_string($e->getCode()) ? $e->getCode() : (string)$e->getCode()];
-        }
-        return [$e->getCode() ? (string)$e->getCode() : '', ''];
-    }
-
     /** @param list<string> $columns */
-    private static function buildMessage(string $operation, string $table, array $columns, string $driverCode, string $sqlState, string $driverMessage): string
+    private static function buildMessage(string $operation, string $table, array $columns, string $driverCode, string $sqlState, string $description): string
     {
         $msg = $operation !== '' ? $operation : 'QUERY';
         if ($table !== '') {
@@ -334,8 +281,8 @@ class DbQueryException extends RuntimeException
         if ($codes !== '') {
             $msg .= ': [' . $codes . ']';
         }
-        if ($driverMessage !== '') {
-            $msg .= ($codes !== '' ? ' ' : ': ') . $driverMessage;
+        if ($description !== '') {
+            $msg .= ($codes !== '' ? ' ' : ': ') . $description;
         }
 
         return $msg;

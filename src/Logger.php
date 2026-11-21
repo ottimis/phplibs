@@ -98,7 +98,7 @@ class Logger
                     'server_name' => gethostname(),
                     // Oscura body/query/header della richiesta e i context
                     // prima dell'invio (il body viene allegato di default).
-                    'before_send' => static fn(\Sentry\Event $event): \Sentry\Event => Redactor::sentryEvent($event),
+                    'before_send' => static fn(\Sentry\Event $event, ?\Sentry\EventHint $hint = null): \Sentry\Event => Redactor::sentryEvent($event, $hint),
                 ]);
                 \Sentry\configureScope(function (\Sentry\State\Scope $scope): void {
                     $scope->setTag('service', $this->serviceName);

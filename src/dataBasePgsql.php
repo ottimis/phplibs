@@ -67,29 +67,17 @@ class dataBasePgsql implements DatabaseInterface, TransactionAwareInterface
     }
 
     /**
-     * Dentro Utils::transaction() una query fallita lancia DbQueryException e
-     * condanna la transazione; con una transazione condannata ogni query viene
-     * rifiutata.
+     * Passa da runStatement(): dentro Utils::transaction() un errore lancia
+     * DbQueryException e condanna la transazione; fuori, esito invariato.
      */
     public function query(string $sql): PDOStatement|bool
     {
         $this->lastInsertId = null;
-        $this->guardQuery($sql);
-        if ($this->isManaged()) {
-            try {
-                $this->result = $this->conn->query($sql);
-            } catch (\PDOException $e) {
-                $this->result = false;
-                $this->markRollbackOnly('a query failed');
-                throw DbQueryException::fromThrowable($e, sql: $sql);
-            }
-            if ($this->result === false) {
-                [$code, $state] = $this->lastErrorCodes();
-                $this->markRollbackOnly('a query failed');
-                throw DbQueryException::fromError($this->error(), $code, $state, sql: $sql);
-            }
-        } else {
-            $this->result = $this->conn->query($sql);
+        try {
+            $this->result = $this->runStatement($sql, fn() => $this->conn->query($sql));
+        } catch (\Throwable $e) {
+            $this->result = false;
+            throw $e;
         }
 
         // If the query has RETURNING, capture the id from the first row
@@ -234,6 +222,16 @@ class dataBasePgsql implements DatabaseInterface, TransactionAwareInterface
     protected function realRollback(): void
     {
         $this->conn->rollBack();
+    }
+
+    /**
+     * Su PostgreSQL un errore lascia la transazione aperta ma abortita (le
+     * query successive falliscono con 25P02, mai in autocommit): la chiude
+     * davvero solo la perdita della connessione o lo spegnimento del server.
+     */
+    protected function serverEndedTransaction(string $driverCode, string $sqlState): bool
+    {
+        return str_starts_with($sqlState, '08') || in_array($sqlState, ['57P01', '57P02', '57P03'], true);
     }
 
     public function close(): bool
