@@ -75,25 +75,15 @@ namespace ottimis\phplibs;
             }
         }
 
+        /**
+         * IP del client via ClientIp (REMOTE_ADDR + X-Forwarded-For da destra,
+         * solo dietro proxy fidati). 'UNKNOWN' solo se REMOTE_ADDR manca.
+         */
         private static function get_client_ip()
         {
-            $ipaddress = '';
-            if (getenv('HTTP_CLIENT_IP')) {
-                $ipaddress = getenv('HTTP_CLIENT_IP');
-            } elseif (getenv('HTTP_X_FORWARDED_FOR')) {
-                $ipaddress = getenv('HTTP_X_FORWARDED_FOR');
-            } elseif (getenv('HTTP_X_FORWARDED')) {
-                $ipaddress = getenv('HTTP_X_FORWARDED');
-            } elseif (getenv('HTTP_FORWARDED_FOR')) {
-                $ipaddress = getenv('HTTP_FORWARDED_FOR');
-            } elseif (getenv('HTTP_FORWARDED')) {
-                $ipaddress = getenv('HTTP_FORWARDED');
-            } elseif (getenv('REMOTE_ADDR')) {
-                $ipaddress = getenv('REMOTE_ADDR');
-            } else {
-                $ipaddress = 'UNKNOWN';
-            }
-            return $ipaddress;
+            $remote = getenv('REMOTE_ADDR') ?: ($_SERVER['REMOTE_ADDR'] ?? '');
+            $xff = getenv('HTTP_X_FORWARDED_FOR') ?: ($_SERVER['HTTP_X_FORWARDED_FOR'] ?? null);
+            return ClientIp::fromServer(['REMOTE_ADDR' => (string)$remote], is_string($xff) ? $xff : null) ?: 'UNKNOWN';
         }
 
         public function log($note, $code = null)
@@ -242,7 +232,8 @@ namespace ottimis\phplibs;
         public static function api($app, $secure = array(), $debug = false)
         {
             $secureMW = function (Request $request, RequestHandler $handler) use ($secure) {
-                $requestIp = Logger::get_client_ip();
+                // Prima Logger::get_client_ip(), inesistente: errore fatale a ogni richiesta
+                $requestIp = ClientIp::resolve($request);
                 if (sizeof($secure) > 0) {
                     if (!in_array($requestIp, $secure)) {
                         $response = new \Slim\Psr7\Response();

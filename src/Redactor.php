@@ -196,8 +196,22 @@ final class Redactor
             $event->setRequest($request);
         }
 
+        // Eccezioni dei driver DB (anche concatenate): il messaggio contiene i
+        // valori della query (Duplicate entry 'mario@...', Key (email)=(...)).
+        $dbEvent = false;
+        foreach ($event->getExceptions() as $exception) {
+            if (self::isDbExceptionType($exception->getType())) {
+                $dbEvent = true;
+                if (!is_a($exception->getType(), DbQueryException::class, true)) {
+                    $exception->setValue(DbQueryException::sanitize($exception->getValue()));
+                }
+            }
+        }
+
         // Argomenti delle funzioni nei frame (catturati se
         // zend.exception_ignore_args è spento): chiave = nome del parametro.
+        // Negli eventi con eccezione DB si tolgono del tutto: $sql e i valori
+        // passati a upsert()/query() non hanno nomi di chiave riconoscibili.
         $stacktraces = [$event->getStacktrace()];
         foreach ($event->getExceptions() as $exception) {
             $stacktraces[] = $exception->getStacktrace();
@@ -205,7 +219,7 @@ final class Redactor
         foreach (array_filter($stacktraces) as $stacktrace) {
             foreach ($stacktrace->getFrames() as $frame) {
                 if ($frame->getVars() !== []) {
-                    $frame->setVars((array)self::redact($frame->getVars()));
+                    $frame->setVars($dbEvent ? [] : (array)self::redact($frame->getVars()));
                 }
             }
         }
@@ -219,6 +233,13 @@ final class Redactor
         }
 
         return $event;
+    }
+
+    private static function isDbExceptionType(string $type): bool
+    {
+        return is_a($type, \mysqli_sql_exception::class, true)
+            || is_a($type, \PDOException::class, true)
+            || is_a($type, DbQueryException::class, true);
     }
 
     /** @return list<array{field: string, name: ?string, size: ?int}> */

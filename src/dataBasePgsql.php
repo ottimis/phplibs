@@ -66,7 +66,23 @@ class dataBasePgsql implements DatabaseInterface
     public function query(string $sql): PDOStatement|bool
     {
         $this->lastInsertId = null;
-        $this->result = $this->conn->query($sql);
+        if (TransactionScope::isActive($this)) {
+            // Dentro Utils::transaction(): DbQueryException senza valori nel messaggio.
+            try {
+                $this->result = $this->conn->query($sql);
+            } catch (\PDOException $e) {
+                $this->result = false;
+                TransactionScope::markRollbackOnly($this);
+                throw DbQueryException::fromThrowable($e, sql: $sql);
+            }
+            if ($this->result === false) {
+                [$code, $state] = $this->lastErrorCodes();
+                TransactionScope::markRollbackOnly($this);
+                throw DbQueryException::fromError($this->error(), $code, $state, sql: $sql);
+            }
+        } else {
+            $this->result = $this->conn->query($sql);
+        }
 
         // If the query has RETURNING, capture the id from the first row
         if ($this->result && stripos($sql, 'RETURNING') !== false) {
@@ -177,18 +193,46 @@ class dataBasePgsql implements DatabaseInterface
         return $info[2] ?? '';
     }
 
+    /**
+     * Codice d'errore del driver e SQLSTATE dell'ultima operazione ('' se nessun errore).
+     *
+     * @return array{0: string, 1: string}
+     */
+    public function lastErrorCodes(): array
+    {
+        $info = $this->conn->errorInfo();
+        if (($info[0] ?? '00000') === '00000' || $info[0] === null) {
+            return ['', ''];
+        }
+        return [(string)($info[1] ?? ''), (string)$info[0]];
+    }
+
     public function startTransaction(): void
     {
+        // Dentro Utils::transaction() si unisce alla transazione aperta.
+        if (TransactionScope::isActive($this)) {
+            return;
+        }
         $this->conn->beginTransaction();
     }
 
     public function commitTransaction(): void
     {
+        // Dentro Utils::transaction() il commit lo fa la transaction() più esterna.
+        if (TransactionScope::isActive($this)) {
+            return;
+        }
         $this->conn->commit();
     }
 
     public function rollbackTransaction(): void
     {
+        // Dentro Utils::transaction(): marca la transazione, la transaction()
+        // più esterna farà rollback e lancerà.
+        if (TransactionScope::isActive($this)) {
+            TransactionScope::markRollbackOnly($this);
+            return;
+        }
         $this->conn->rollBack();
     }
 

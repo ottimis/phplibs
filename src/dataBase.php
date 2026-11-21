@@ -136,6 +136,11 @@ class dataBase implements DatabaseInterface
      */
     public function startTransaction(): void
     {
+        // Dentro Utils::transaction() si unisce alla transazione aperta: un BEGIN
+        // annidato su MySQL farebbe commit implicito di quella in corso.
+        if (TransactionScope::isActive($this)) {
+            return;
+        }
         mysqli_begin_transaction($this->conn);
     }
 
@@ -146,6 +151,10 @@ class dataBase implements DatabaseInterface
      */
     public function commitTransaction(): void
     {
+        // Dentro Utils::transaction() il commit lo fa la transaction() più esterna.
+        if (TransactionScope::isActive($this)) {
+            return;
+        }
         mysqli_commit($this->conn);
     }
 
@@ -156,6 +165,12 @@ class dataBase implements DatabaseInterface
      */
     public function rollbackTransaction(): void
     {
+        // Dentro Utils::transaction(): marca la transazione, la transaction()
+        // più esterna farà rollback e lancerà.
+        if (TransactionScope::isActive($this)) {
+            TransactionScope::markRollbackOnly($this);
+            return;
+        }
         mysqli_rollback($this->conn);
     }
 
@@ -167,8 +182,38 @@ class dataBase implements DatabaseInterface
      */
     public function query(string $sql): mysqli_result|bool
     {
-        $this->result = mysqli_query($this->conn, $sql);
+        if (!TransactionScope::isActive($this)) {
+            $this->result = mysqli_query($this->conn, $sql);
+            return $this->result;
+        }
+
+        // Dentro Utils::transaction() ogni query fallita lancia DbQueryException
+        // (senza valori nel messaggio), sia con mysqli_report attivo (default
+        // PHP 8.1+, mysqli_sql_exception) sia con il report spento (false).
+        try {
+            $this->result = mysqli_query($this->conn, $sql);
+        } catch (\mysqli_sql_exception $e) {
+            $this->result = false;
+            TransactionScope::markRollbackOnly($this);
+            throw DbQueryException::fromThrowable($e, sql: $sql);
+        }
+        if ($this->result === false) {
+            [$code, $state] = $this->lastErrorCodes();
+            TransactionScope::markRollbackOnly($this);
+            throw DbQueryException::fromError($this->error(), $code, $state, sql: $sql);
+        }
         return $this->result;
+    }
+
+    /**
+     * Codice d'errore e SQLSTATE dell'ultima operazione ('' se nessun errore).
+     *
+     * @return array{0: string, 1: string}
+     */
+    public function lastErrorCodes(): array
+    {
+        $errno = mysqli_errno($this->conn);
+        return $errno ? [(string)$errno, (string)mysqli_sqlstate($this->conn)] : ['', ''];
     }
 
     /**

@@ -1,5 +1,37 @@
 # Changelog
 
+## [9.1.0] - 2026-11-21
+
+Nessun breaking change: senza `transaction()` e senza `DB_STRICT_WRITES` il comportamento e il valore di ritorno di `upsert()`/`upsertMany()`/`select()` e dei metodi `startTransaction()`/`commitTransaction()`/`rollbackTransaction()` non cambiano. Origine: review di sicurezza di un progetto che usa la libreria (scritture fallite in silenzio dentro le transazioni, valori SQL nei log, IP del client falsificabile).
+
+### Added
+
+- **`Utils::transaction(callable $fn): mixed`** — apre la transazione, esegue `$fn($utils)`, fa commit e restituisce il valore di `$fn`; su qualsiasi `Throwable` fa rollback e rilancia. Dentro `transaction()`:
+  - ogni query fallita lancia **`ottimis\phplibs\DbQueryException`**: `upsert()`, `upsertMany()` (anche righe con colonne diverse), `select()`, query raw via `dataBase->query()`/`dataBasePgsql->query()` sulla stessa connessione, sia con `mysqli_report` attivo (default) sia spento;
+  - una query fallita condanna la transazione anche se `$fn` cattura l'eccezione: alla fine rollback e `DbQueryException` (operazione `COMMIT`). Su PostgreSQL la transazione era comunque abortita dal server;
+  - annidamento: una `transaction()` dentro un'altra (anche da un'altra istanza `Utils` sulla stessa connessione) si unisce all'esterna, senza nuovo BEGIN. Un'eccezione a qualsiasi livello annulla tutto. Lo stato vive sulla connessione (`TransactionScope`, interna), non sull'istanza `Utils`;
+  - `startTransaction()`/`commitTransaction()` chiamati dentro (servizi esistenti) non fanno nulla, su `Utils` e sulle classi `dataBase`/`dataBasePgsql`: prima un BEGIN annidato su MySQL faceva commit implicito della transazione aperta. `rollbackTransaction()` dentro marca la transazione da annullare.
+- **`DbQueryException`** (estende `RuntimeException`): `getOperation()`, `getTable()`, `getColumns()`, `getDriverCode()`, `getSqlState()`, `getDriverMessage()`; messaggio `"<OP> on <table> (<colonne>) failed: [<sqlstate>/<codice>] <messaggio driver ripulito>"`, mai i valori e nessuna `previous` (l'eccezione del driver contiene i valori e Sentry invia anche le eccezioni concatenate). Statici: `sanitize(string)`, `fromThrowable()`, `fromError()`, `describe(string $sql)`, `isDriverException()`.
+- **`DB_STRICT_WRITES`** (default spento, letta con `Env::flag()`): `upsert()`/`upsertMany()` lanciano `DbQueryException` anche fuori da `transaction()`. Le letture fuori da `transaction()` non cambiano.
+- `dataBase::lastErrorCodes()` / `dataBasePgsql::lastErrorCodes()`: `[codice driver, SQLSTATE]` dell'ultima operazione (non nell'interfaccia `DatabaseInterface`, che resta invariata).
+- **`ottimis\phplibs\ClientIp`**: `resolve(ServerRequestInterface): string`, `fromServer(array $server, ?string $forwardedFor = null): string`, `isTrusted(string): bool`. Parte da `REMOTE_ADDR`; solo se è un proxy fidato percorre `X-Forwarded-For` da destra a sinistra scartando i proxy fidati: il primo indirizzo non fidato è il client. Header assente, malformato o di soli proxy fidati → `REMOTE_ADDR`; `REMOTE_ADDR` assente → `''`. `Client-IP`/`X-Real-IP`/`Forwarded` ignorati. IPv4, IPv6, porte e IPv4-mapped gestiti.
+- **`TRUSTED_PROXIES`**: CIDR o IP separati da virgola, sostituisce il default `127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, ::1/128, fc00::/7, fe80::/10`. Vuota = nessun proxy fidato. Con un CDN davanti al load balancer vanno aggiunti i suoi range.
+- Test: `php tests/TransactionTest.php`, `php tests/SqlLogRedactionTest.php`, `php tests/ClientIpTest.php`, `php tests/TransactionIntegrationTest.php` (MySQL/MariaDB/PostgreSQL reali via `IT_MYSQL`/`IT_PGSQL`, altrimenti skip).
+
+### Security
+
+- **I log di errore di `Utils` non contengono più i valori delle query.** `upsert()`, `upsertMany()`, `select()` e `dbSelect()` concatenavano la query completa (hash di password, token di reset, dati personali) nel messaggio, verso tutti i driver del Logger, Sentry e `error_log`. Ora il messaggio contiene operazione, tabella, nomi delle colonne, codice d'errore del driver e messaggio del driver ripulito; i dettagli strutturati vanno in `$data` (`operation`, `table`, `columns`, `driverCode`, `sqlState`, `chunk`). La query completa resta nel messaggio solo con `Env::isLocal()`. Codici invariati (`DBSQL`, `DBSLC2`); nuovo `DBTRX` per commit/rollback di `transaction()`.
+- Ripulitura del messaggio del driver (best effort, non garanzia formale): valori tra apici → `'?'` (si tengono gli identificatori dopo `key`, `column`, `constraint`, `relation`, `table`, `index`…), righe PostgreSQL `DETAIL`/`LINE`/`HINT`/`CONTEXT` e caret rimossi, `=(…)`/`contains (…)` → `(?)`, prefisso PDO `SQLSTATE[…]` compattato, max 300 caratteri. Verificato sui messaggi reali di MySQL 8.4, MariaDB 11.7 e PostgreSQL 17.
+- **`slimErrorHandler()`**: per `mysqli_sql_exception` e `PDOException` non gestite il messaggio nel log è ripulito (prima `near '…'` o `Key (email)=(…)` finivano nei log). `?debug=1` (solo con `ERROR_DETAILS_ENABLED` fuori produzione) mostra ancora il messaggio originale.
+- **Sentry** (`Redactor::sentryEvent`): il valore delle eccezioni DB (anche concatenate) è ripulito e, negli eventi con un'eccezione DB, gli argomenti dei frame vengono rimossi (`$sql` e i dati passati a `upsert()` non hanno nomi di chiave riconoscibili).
+- `LoggerPdo::api()`/`LoggerPSQL::api()`: l'allowlist IP usa `ClientIp::resolve()`. Prima chiamava `Logger::get_client_ip()`, che non esiste (errore fatale a ogni richiesta con allowlist), e la logica privata dava la precedenza a `Client-IP`/`X-Forwarded-For` scritti dal client.
+
+### Invariato (da sapere)
+
+- `upsert()` restituisce ancora `sql` (query completa) ed `error` (messaggio originale del driver): non restituire quell'array al client.
+- `select(['log' => true])` (codice `DBSLC1`) e `comboList(['log' => true])` loggano ancora la query completa: è un opt-in esplicito per il debug, da non lasciare nel codice.
+- Fuori da `transaction()` le eccezioni del driver di `select()` e delle query raw risalgono come prima (`mysqli_sql_exception`/`PDOException`).
+
 ## [9.0.0] - 2026-10-23
 
 ### ⚠️ Breaking — cambio di comportamento di OGMail

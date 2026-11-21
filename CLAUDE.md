@@ -8,7 +8,7 @@ Dopo modifiche funzionali o sostanziali (nuovi metodi, cambio firma, deprecazion
 
 ## Project Overview
 
-**ottimis/phplibs** is a PHP library (v9.0.1) providing tools for building RESTful APIs with Slim Framework. It includes database abstraction (MySQL + PostgreSQL), routing, validation, logging, email, HTTP utilities, and pgvector support.
+**ottimis/phplibs** is a PHP library (v9.1.0) providing tools for building RESTful APIs with Slim Framework. It includes database abstraction (MySQL + PostgreSQL), routing, validation, logging, email, HTTP utilities, and pgvector support.
 
 - **Namespace**: `ottimis\phplibs`
 - **PHP Version**: 8.4+
@@ -61,6 +61,8 @@ while ($row = $db->fetchassoc($res1)) {
 - **`Logger`** - Multi-driver logging (db, logstash, AWS CloudWatch, GELF/Graylog)
 - **`Auth`** - JWT authentication with Firebase JWT library
 - **`OGMail`** - Email via SMTP (PHPMailer) or AWS SES. v9.0.0+: ogni invio passa da `MailGuard` (vedi sezione OGMail / MailGuard)
+- **`ClientIp`** - v9.1.0+: IP del client dietro proxy (vedi sezione ClientIp). Unico modo ammesso per rate limit/allowlist per IP
+- **`DbQueryException`** - v9.1.0+: query fallita dentro `transaction()` (o con `DB_STRICT_WRITES`); messaggio senza valori
 
 ### Environment Variables
 
@@ -91,6 +93,10 @@ Database:
 - `DB_TIMEZONE` / `DB_TIMEZONE_{name}` — override DB del timezone di sessione (v8.2.0+); senza di essi vale `TIMEZONE` (vedi sezione Ambiente). Non impostato nulla = default del server. Un timezone rifiutato dal server è un errore fatale alla connessione, non un warning
 - `SQL_MODE` / `SQL_MODE_LEGACY` — `sql_mode` di sessione (solo MySQL); `SQL_MODE_LEGACY=true` azzera il sql_mode
 - Multi-db: `DB_HOST_{name}`, `DB_USER_{name}`, etc.
+- `DB_STRICT_WRITES` — `true`: `upsert()`/`upsertMany()` lanciano `DbQueryException` anche fuori da `transaction()` (v9.1.0+, default spento)
+
+Rete:
+- `TRUSTED_PROXIES` — CIDR/IP (virgola, IPv4/IPv6) dei proxy fidati per `ClientIp`; **sostituisce** il default (loopback, privati, `100.64.0.0/10`, link-local); vuota = nessuno fidato (v9.1.0+)
 
 Mail (`MailGuard`, v9.0.0+) — fuori produzione nessuna mail raggiunge i destinatari reali:
 - `MAIL_REDIRECT_TO` — indirizzi (virgola) su cui dirottare ogni mail fuori produzione; senza indirizzi validi la mail non parte (fail-closed). Ignorata in produzione
@@ -125,17 +131,24 @@ $utils = Utils::createNew();
 $utils = Utils::createNew("secondary");
 ```
 
-### Transactions
+### Transactions — `transaction()` (v9.1.0+)
+
+**Per le scritture multiple usare SEMPRE `transaction()`**, mai `startTransaction()` + try/catch: `upsert()`/`upsertMany()` su errore restituiscono `success => 0` senza lanciare, quindi il catch non scatta e si committano dati parziali.
 
 ```php
-$utils->startTransaction();
-try {
-    // ... operations ...
-    $utils->commitTransaction();
-} catch (Exception $e) {
-    $utils->rollbackTransaction();
-}
+$id = $utils->transaction(function (Utils $u) use ($order, $lines) {
+    $id = $u->upsert(UPSERT_MODE::INSERT, 'orders', $order)['id'];
+    $u->upsertMany('order_lines', $lines);
+    return $id;                    // valore restituito da transaction() dopo il COMMIT
+});                                // query fallita → ROLLBACK + DbQueryException
 ```
+
+- Dentro `transaction()` ogni query fallita sulla stessa connessione lancia `DbQueryException` (`upsert`, `upsertMany`, `select`, `dataBase->query()` raw) e **condanna** la transazione: anche se `$fn` la cattura, alla fine rollback + `DbQueryException` (`getOperation() === 'COMMIT'`). Per gestire un errore atteso (es. duplicato) controllare prima con una `select()`, non catturare e proseguire.
+- Annidamento: `transaction()` dentro `transaction()` (anche da un'altra istanza `Utils` sulla stessa connessione) si unisce all'esterna. `startTransaction()`/`commitTransaction()` chiamati dentro (servizi esistenti) non fanno nulla; `rollbackTransaction()` marca da annullare. Lo stato è per connessione: `Utils::createNew()` = connessione separata = transazione separata.
+- `DbQueryException`: `getOperation()`, `getTable()`, `getColumns()`, `getDriverCode()`, `getSqlState()`, `getDriverMessage()` (ripulito). Mai i valori, mai `previous`.
+- Fuori da `transaction()` e senza `DB_STRICT_WRITES` tutto come prima, inclusi `startTransaction()`/`commitTransaction()`/`rollbackTransaction()`.
+- Driver: entrambi **lanciano già** su query fallita (mysqli: `mysqli_report` default PHP 8.1+ → `mysqli_sql_exception`; PDO: `ERRMODE_EXCEPTION` → `PDOException`). Fuori da `transaction()` `select()` e le query raw fanno risalire quelle eccezioni; solo `upsert()`/`upsertMany()` le catturano e restituiscono `success => 0`.
+- Test: `php tests/TransactionTest.php`; driver reali `IT_MYSQL=host:port:user:pass:db IT_PGSQL=... php tests/TransactionIntegrationTest.php`.
 
 ---
 
@@ -848,12 +861,27 @@ try {
 
 `Utils::slimErrorHandler()` automatically passes the caught exception to Sentry via `Logger::error()`. If Logger itself fails, a direct Sentry fallback captures the exception.
 
+### Valori SQL nei log (v9.1.0+)
+
+I log di errore di `Utils` (codici `DBSQL`, `DBSLC2`, `DBTRX`) contengono operazione, tabella, colonne, codice e messaggio **ripulito** del driver (`DbQueryException::sanitize()`: valori tra apici → `'?'`, righe PG `DETAIL`/`LINE` rimosse), mai i valori; la query completa solo con `Env::isLocal()`. Stessa pulizia in `slimErrorHandler()` per `mysqli_sql_exception`/`PDOException` e in Sentry (valore ripulito, argomenti dei frame rimossi negli eventi DB). Restano con la query completa, per scelta: il valore di ritorno di `upsert()` (`sql`, `error`: mai restituirlo al client) e `select(['log' => true])` (opt-in di debug). Test: `php tests/SqlLogRedactionTest.php`.
+
 ### Redaction (v8.3.0+)
 
 `ottimis\phplibs\Redactor` oscura i dati sensibili **prima** che escano verso un log. È applicato automaticamente a: `$data` di `log()`/`warning()`/`error()` (tutti i driver + context Sentry), log di `slimErrorHandler()`, `before_send` di Sentry (body/query/cookie/header della richiesta allegata, argomenti dei frame, extra e context).
 - Chiavi sensibili: match **case-insensitive, per sottostringa, ignorando `_`/`-`** su `password`, `passwd`, `pwd`, `secret`, `token`, `authorization`, `cookie`, `apikey`, `privatekey`, `credential`, `sessionid`, `cvv` — a qualsiasi profondità. Valore → `[REDACTED]`
 - Chiavi extra per progetto: env `LOG_REDACT_KEYS` (separate da virgola, stessa normalizzazione)
 - API: `Redactor::redact($data)`, `Redactor::requestBody($request)`, `Redactor::requestHeaders($request)` (allowlist), `Redactor::isSensitiveKey($key)`. Usarle anche nei log scritti a mano dai progetti invece di loggare `$request->getBody()`
+
+---
+
+## ClientIp (v9.1.0+)
+
+```php
+$ip = ClientIp::resolve($request);      // PSR-7
+$ip = ClientIp::fromServer($_SERVER);   // senza PSR-7
+```
+
+**MAI usare il primo elemento di `X-Forwarded-For`**: dietro un ALB in modalità append (default AWS) lo scrive il client, e un rate limit per IP si aggira cambiando l'header. `ClientIp` parte da `REMOTE_ADDR` e solo se è un proxy fidato (`TRUSTED_PROXIES`) percorre `X-Forwarded-For` da destra scartando i proxy fidati: il primo non fidato è il client. Header assente/malformato/di soli proxy fidati → `REMOTE_ADDR`; senza `REMOTE_ADDR` → `''`. Con un CDN davanti all'ALB (es. Cloudflare) aggiungere i suoi range a `TRUSTED_PROXIES` (che sostituisce il default). Test: `php tests/ClientIpTest.php`.
 
 ---
 

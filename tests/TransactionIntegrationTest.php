@@ -1,0 +1,194 @@
+<?php
+
+/**
+ * Integration test for Utils::transaction() on real MySQL and PostgreSQL.
+ *
+ * Skipped unless the connections are configured:
+ *   IT_MYSQL=host:port:user:password:db   e.g. 127.0.0.1:33071:root:it:it
+ *   IT_PGSQL=host:port:user:password:db   e.g. 127.0.0.1:54371:postgres:it:it
+ *
+ * Throwaway servers:
+ *   docker run -d --rm --name phplibs-it-mysql -e MYSQL_ROOT_PASSWORD=it -e MYSQL_DATABASE=it -p 127.0.0.1:33071:3306 mysql:8.4
+ *   docker run -d --rm --name phplibs-it-pg -e POSTGRES_PASSWORD=it -e POSTGRES_DB=it -p 127.0.0.1:54371:5432 postgres:17
+ *
+ * Run: `php tests/TransactionIntegrationTest.php`. Exits 0 on success, 1 on failure.
+ */
+
+putenv('LOG_DRIVER=local');
+putenv('ENV=production');
+putenv('NO_NOTIFY=1');
+putenv('DB_STRICT_WRITES');
+ini_set('error_log', '/dev/null');
+require __DIR__ . '/../vendor/autoload.php';
+
+use ottimis\phplibs\DbQueryException;
+use ottimis\phplibs\schemas\UPSERT_MODE;
+use ottimis\phplibs\Utils;
+
+const SENTINEL = 'it-sentinel@example.com';
+
+$failures = 0;
+function check(string $label, mixed $got, mixed $expected): void
+{
+    global $failures;
+    if ($got !== $expected) {
+        $failures++;
+        echo "FAIL {$label}\n  expected: " . var_export($expected, true) . "\n  got:      " . var_export($got, true) . "\n";
+    } else {
+        echo "ok   {$label}\n";
+    }
+}
+function caught(callable $fn): ?Throwable
+{
+    try {
+        $fn();
+    } catch (Throwable $e) {
+        return $e;
+    }
+    return null;
+}
+function rowCount(Utils $u): int
+{
+    $r = $u->select(['select' => ['COUNT(*) AS n'], 'from' => 'it_items']);
+    return (int)$r['data'][0]['n'];
+}
+
+$targets = ['mysql' => getenv('IT_MYSQL'), 'pgsql' => getenv('IT_PGSQL')];
+$ran = 0;
+foreach ($targets as $driver => $conf) {
+    if (!$conf) {
+        echo "skip {$driver}: IT_" . strtoupper($driver === 'mysql' ? 'MYSQL' : 'PGSQL') . " not set\n";
+        continue;
+    }
+    $ran++;
+    [$host, $port, $user, $pass, $name] = explode(':', $conf);
+    $conn = 'it' . $driver;
+    putenv("DB_DRIVER_{$conn}={$driver}");
+    putenv("DB_HOST_{$conn}={$host}");
+    putenv("DB_PORT_{$conn}={$port}");
+    putenv("DB_USER_{$conn}={$user}");
+    putenv("DB_PASSWORD_{$conn}={$pass}");
+    putenv("DB_NAME_{$conn}={$name}");
+
+    echo "\n== {$driver} ==\n";
+    $u = Utils::createNew($conn);
+    $db = $u->dataBase;
+    $db->query('DROP TABLE IF EXISTS it_items');
+    $db->query($driver === 'pgsql'
+        ? 'CREATE TABLE it_items (id SERIAL PRIMARY KEY, code VARCHAR(50) NOT NULL UNIQUE, email VARCHAR(100))'
+        : 'CREATE TABLE it_items (id INT AUTO_INCREMENT PRIMARY KEY, code VARCHAR(50) NOT NULL UNIQUE, email VARCHAR(100)) ENGINE=InnoDB');
+    $reset = static fn() => $db->query($driver === 'pgsql' ? 'TRUNCATE it_items RESTART IDENTITY' : 'TRUNCATE it_items');
+
+    // --- what the driver does today on a failed query (outside transaction()) ---
+    $e = caught(fn() => $db->query("INSERT INTO it_items (code, nope) VALUES ('x', 1)"));
+    $expectedClass = $driver === 'pgsql' ? PDOException::class : mysqli_sql_exception::class;
+    check("$driver baseline: raw failed query throws " . $expectedClass, $e !== null ? get_class($e) : 'no exception', $expectedClass);
+    $e = caught(fn() => $u->select(['select' => ['nope'], 'from' => 'it_items']));
+    check("$driver baseline: select() on bad column throws the driver exception", $e !== null ? get_class($e) : 'no exception', $expectedClass);
+    $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'dup'], [], true);
+    $res = $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'dup', 'email' => SENTINEL], [], true);
+    if ($driver === 'pgsql') {
+        // PG with noUpdate = ON CONFLICT DO NOTHING: not an error. Use a NOT NULL violation instead.
+        $res = $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => null, 'email' => SENTINEL], [], true, ['code']);
+    }
+    check("$driver baseline: failed upsert returns success 0 (no exception)", $res['success'], 0);
+    $reset();
+
+    // --- second write fails: first rolled back ---
+    $e = caught(fn() => $u->transaction(function (Utils $u) {
+        $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'a1', 'email' => 'first@example.com'], [], true);
+        $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => null, 'email' => SENTINEL], [], true, ['code']);
+    }));
+    check("$driver tx: DbQueryException", $e instanceof DbQueryException, true);
+    check("$driver tx: SQLSTATE 23xxx", str_starts_with($e?->getSqlState() ?? '', '23'), true);
+    check("$driver tx: no value in message", str_contains((string)$e?->getMessage(), SENTINEL), false);
+    check("$driver tx: first write rolled back", rowCount($u), 0);
+
+    // --- commit ---
+    $ret = $u->transaction(function (Utils $u) {
+        $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'ok1'], [], true);
+        return $u->upsertMany('it_items', [['code' => 'ok2'], ['code' => 'ok3']], true, ['code'])['affectedRows'];
+    });
+    check("$driver tx: commit + return value", [$ret, rowCount($u)], [2, 3]);
+    $reset();
+
+    // --- nested, inner exception caught by the outer ---
+    $e = caught(fn() => $u->transaction(function (Utils $u) {
+        $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'n1'], [], true);
+        try {
+            $u->transaction(function (Utils $u) {
+                $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'n2'], [], true);
+                throw new RuntimeException('inner');
+            });
+        } catch (RuntimeException) {
+        }
+        $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'n3'], [], true);
+    }));
+    check("$driver nested: outer throws COMMIT", $e instanceof DbQueryException ? $e->getOperation() : null, 'COMMIT');
+    check("$driver nested: everything rolled back", rowCount($u), 0);
+
+    // --- legacy service inside transaction(): no implicit commit ---
+    $e = caught(fn() => $u->transaction(function (Utils $u) {
+        $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'l1'], [], true);
+        // what a legacy service does
+        $u->startTransaction();
+        $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'l2'], [], true);
+        $u->commitTransaction();
+        throw new LogicException('after legacy commit');
+    }));
+    check("$driver legacy: original exception", $e instanceof LogicException, true);
+    check("$driver legacy: legacy commit did not persist", rowCount($u), 0);
+
+    // --- raw query and select inside transaction() ---
+    $e = caught(fn() => $u->transaction(fn(Utils $u) => $u->dataBase->query("INSERT INTO it_items (code, nope) VALUES ('" . SENTINEL . "', 1)")));
+    check("$driver raw query in tx: DbQueryException INSERT on it_items", $e instanceof DbQueryException ? [$e->getOperation(), $e->getTable()] : get_class($e), ['INSERT', 'it_items']);
+    check("$driver raw query in tx: no value", str_contains((string)$e?->getMessage(), SENTINEL), false);
+    $e = caught(fn() => $u->transaction(fn(Utils $u) => $u->select(['select' => ['nope'], 'from' => 'it_items', 'where' => [['field' => 'email', 'value' => SENTINEL]]])));
+    check("$driver select in tx: DbQueryException SELECT", $e instanceof DbQueryException ? $e->getOperation() : null, 'SELECT');
+
+    // --- failure swallowed inside fn: rolled back anyway ---
+    $e = caught(fn() => $u->transaction(function (Utils $u) {
+        $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 's1'], [], true);
+        try {
+            $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => null], [], true, ['code']);
+        } catch (DbQueryException) {
+        }
+        return 'ignored';
+    }));
+    check("$driver swallowed: rolled back and thrown", [$e instanceof DbQueryException, rowCount($u)], [true, 0]);
+
+    // --- connection usable after a failed transaction, legacy API unchanged ---
+    $u->startTransaction();
+    $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'after'], [], true);
+    $u->commitTransaction();
+    check("$driver legacy API after failures", rowCount($u), 1);
+    $reset();
+
+    // --- strict flag ---
+    putenv('DB_STRICT_WRITES=true');
+    $e = caught(fn() => $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => null], [], true, ['code']));
+    check("$driver strict: upsert throws outside tx", $e instanceof DbQueryException, true);
+    putenv('DB_STRICT_WRITES');
+
+    // --- mysqli_report OFF: query() returns false instead of throwing ---
+    if ($driver === 'mysql') {
+        mysqli_report(MYSQLI_REPORT_OFF);
+        check('mysql report off: raw query returns false outside tx', $db->query('SELECT nope FROM it_items'), false);
+        $res = $u->select(['select' => ['nope'], 'from' => 'it_items']);
+        check('mysql report off: select returns success false outside tx', $res['success'], false);
+        $e = caught(fn() => $u->transaction(fn(Utils $u) => $u->dataBase->query('SELECT nope FROM it_items')));
+        check('mysql report off: raw query throws in tx', $e instanceof DbQueryException ? $e->getDriverCode() : null, '1054');
+        $e = caught(fn() => $u->transaction(fn(Utils $u) => $u->select(['select' => ['nope'], 'from' => 'it_items'])));
+        check('mysql report off: select throws in tx', $e instanceof DbQueryException, true);
+        mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+    }
+
+    $db->query('DROP TABLE it_items');
+}
+
+if ($ran === 0) {
+    echo "\nNo database configured: skipped.\n";
+    exit(0);
+}
+echo $failures === 0 ? "\nAll tests passed.\n" : "\n{$failures} test(s) failed.\n";
+exit($failures === 0 ? 0 : 1);

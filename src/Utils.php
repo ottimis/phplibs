@@ -7,6 +7,7 @@ use JsonException;
 use ottimis\phplibs\Interfaces\DatabaseInterface;
 use ottimis\phplibs\schemas\UPSERT_MODE;
 use RuntimeException;
+use Throwable;
 use Slim\Exception\HttpMethodNotAllowedException;
 use Slim\Exception\HttpNotFoundException;
 
@@ -60,19 +61,164 @@ class Utils
         return new self($dbName, false);
     }
 
+    /**
+     * Fuori da transaction(): BEGIN come sempre. Dentro: si unisce alla
+     * transazione aperta (nessun BEGIN: su MySQL farebbe commit implicito).
+     */
     public function startTransaction(): void
     {
+        if (TransactionScope::isActive($this->dataBase)) {
+            return;
+        }
         $this->dataBase->startTransaction();
     }
 
+    /** Fuori da transaction(): COMMIT. Dentro: nulla, committa la transaction() più esterna. */
     public function commitTransaction(): void
     {
+        if (TransactionScope::isActive($this->dataBase)) {
+            return;
+        }
         $this->dataBase->commitTransaction();
     }
 
+    /**
+     * Fuori da transaction(): ROLLBACK. Dentro: marca la transazione, la
+     * transaction() più esterna farà rollback e lancerà DbQueryException.
+     */
     public function rollbackTransaction(): void
     {
+        if (TransactionScope::isActive($this->dataBase)) {
+            TransactionScope::markRollbackOnly($this->dataBase);
+            return;
+        }
         $this->dataBase->rollbackTransaction();
+    }
+
+    /**
+     * Esegue $fn in una transazione: commit e valore di $fn se va tutto bene,
+     * rollback e rilancio su qualsiasi Throwable.
+     *
+     * Dentro $fn ogni query fallita (upsert, upsertMany, select, query raw sulla
+     * stessa connessione) lancia DbQueryException e condanna la transazione:
+     * anche se $fn cattura l'eccezione e prosegue, alla fine si fa rollback e
+     * si lancia (su PostgreSQL la transazione è comunque abortita dal server).
+     *
+     * Annidata (anche da un'altra istanza Utils sulla stessa connessione) si
+     * unisce all'esterna, senza nuovo BEGIN. startTransaction()/
+     * commitTransaction() chiamati dentro non fanno nulla; rollbackTransaction()
+     * marca la transazione da annullare.
+     *
+     * @template T
+     * @param callable(Utils): T $fn riceve questa istanza
+     * @return T
+     * @throws DbQueryException se una query fallisce o la transazione va annullata
+     */
+    public function transaction(callable $fn): mixed
+    {
+        $db = $this->dataBase;
+
+        if (TransactionScope::isActive($db)) {
+            TransactionScope::enter($db);
+            try {
+                return $fn($this);
+            } catch (Throwable $e) {
+                TransactionScope::markRollbackOnly($db);
+                throw $e;
+            } finally {
+                TransactionScope::leave($db);
+            }
+        }
+
+        // BEGIN reale prima di attivare lo scope (dentro lo scope il driver lo salterebbe)
+        $db->startTransaction();
+        TransactionScope::open($db);
+        try {
+            $result = $fn($this);
+        } catch (Throwable $e) {
+            TransactionScope::close($db);
+            $this->rollbackQuietly();
+            throw $e;
+        }
+
+        $rollbackOnly = TransactionScope::isRollbackOnly($db);
+        TransactionScope::close($db);
+        if ($rollbackOnly) {
+            $this->rollbackQuietly();
+            $e = new DbQueryException('COMMIT', driverMessage: 'transaction rolled back: a query failed or rollbackTransaction() was called inside transaction()');
+            $this->Log->error($e->getMessage(), "DBTRX");
+            throw $e;
+        }
+
+        try {
+            $db->commitTransaction();
+        } catch (Throwable $e) {
+            $this->rollbackQuietly();
+            throw $this->queryFailure($e, 'COMMIT', '', [], '', "DBTRX");
+        }
+
+        return $result;
+    }
+
+    private function rollbackQuietly(): void
+    {
+        try {
+            $this->dataBase->rollbackTransaction();
+        } catch (Throwable $e) {
+            $this->Log->error(DbQueryException::fromThrowable($e, 'ROLLBACK')->getMessage(), "DBTRX");
+        }
+    }
+
+    /**
+     * Le query fallite lanciano invece di restituire success => 0?
+     * Sempre dentro transaction(); per le scritture anche con DB_STRICT_WRITES.
+     */
+    private function throwsOnFailure(bool $write): bool
+    {
+        return TransactionScope::isActive($this->dataBase)
+            || ($write && Env::flag('DB_STRICT_WRITES'));
+    }
+
+    /**
+     * Logga una query fallita SENZA valori (operazione, tabella, colonne, codice e
+     * messaggio ripulito del driver) e restituisce l'eccezione corrispondente.
+     * La query completa va nei log solo con Env::isLocal().
+     *
+     * @param Throwable|string $error eccezione del driver o messaggio di $db->error()
+     * @param list<string> $columns
+     */
+    private function queryFailure(Throwable|string $error, string $operation, string $table, array $columns, string $sql, string $code, string $level = 'error', array $extra = []): DbQueryException
+    {
+        if ($error instanceof Throwable) {
+            $e = DbQueryException::fromThrowable($error, $operation, $table, $columns, $sql);
+        } else {
+            [$driverCode, $sqlState] = method_exists($this->dataBase, 'lastErrorCodes')
+                ? $this->dataBase->lastErrorCodes()
+                : ['', ''];
+            $e = DbQueryException::fromError($error, $driverCode, $sqlState, $operation, $table, $columns, $sql);
+        }
+
+        $data = [
+            'operation' => $e->getOperation(),
+            'table' => $e->getTable(),
+            'columns' => $e->getColumns(),
+            'driverCode' => $e->getDriverCode(),
+            'sqlState' => $e->getSqlState(),
+        ] + $extra;
+        // Nel testo (non in $data): il driver local di Logger scrive solo il testo
+        $note = $e->getMessage();
+        if (Env::isLocal() && $sql !== '') {
+            $note .= ' Query: ' . $sql;
+        }
+        $this->Log->$level($note, $code, $data);
+
+        return $e;
+    }
+
+    /** Nome della tabella principale da "from" ("users u" → "users"). */
+    private static function tableOf(mixed $from): string
+    {
+        return is_string($from) ? (preg_split('/\s+/', trim($from))[0] ?? '') : '';
     }
 
     /**
@@ -141,22 +287,26 @@ class Utils
             $ret['sql'] = $sql;
             $r = $db->query($sql);
 
-            if (!$r) {
-                $this->Log->error('Errore inserimento: ' . $db->error() . " Query: " . $sql, "DBSQL");
-                $ret['success'] = 0;
-                $ret['error'] = $db->error();
-            } else {
+            if ($r) {
                 $ret['affectedRows'] = $db->affectedRows();
                 $ret['id'] = $db->insert_id();
                 $ret['success'] = 1;
+                return $ret;
             }
-            return $ret;
+            $failure = (string)$db->error();
         } catch (Exception $e) {
-            $this->Log->error('Eccezione db: ' . $e->getMessage() . " Query: " . ($sql ?? ''), "DBSQL");
-            $ret['success'] = 0;
-            $ret['error'] = $e->getMessage();
-            return $ret;
+            $failure = $e;
         }
+
+        // Log senza valori; il valore di ritorno resta quello storico (sql ed error inclusi)
+        $e = $this->queryFailure($failure, $mode === UPSERT_MODE::INSERT ? 'INSERT' : 'UPDATE', $table, array_keys($ar), $sql ?? '', "DBSQL");
+        if ($this->throwsOnFailure(true)) {
+            TransactionScope::markRollbackOnly($db);
+            throw $e;
+        }
+        $ret['success'] = 0;
+        $ret['error'] = $failure instanceof Throwable ? $failure->getMessage() : $failure;
+        return $ret;
     }
 
     /**
@@ -209,7 +359,12 @@ class Utils
 
         $columns = $this->upsertManyColumns($rows, $chunkSize);
         if (is_string($columns)) {
-            $this->Log->error('upsertMany su ' . $table . ': ' . $columns, "DBSQL");
+            $e = new DbQueryException('UPSERT_MANY', $table, driverMessage: $columns);
+            $this->Log->error($e->getMessage(), "DBSQL");
+            if ($this->throwsOnFailure(true)) {
+                TransactionScope::markRollbackOnly($this->dataBase);
+                throw $e;
+            }
             return ['success' => 0, 'error' => $columns] + $ret;
         }
 
@@ -222,15 +377,23 @@ class Utils
 
         foreach (array_chunk($rows, $chunkSize) as $i => $chunk) {
             $sql = '';
+            $failure = null;
             try {
                 $sql = $this->buildUpsertManySql($table, $columns, $chunk, $noUpdate, $conflictKeys, $mysql['rowAlias'] ?? false);
                 $r = $db->query($sql);
-                $error = $r ? null : $db->error();
+                if (!$r) {
+                    $failure = (string)$db->error();
+                }
             } catch (Exception $e) {
-                $error = $e->getMessage();
+                $failure = $e;
             }
-            if ($error !== null) {
-                $this->Log->error('Errore upsertMany: ' . $error . " Blocco: $i Query: " . substr($sql, 0, 500), "DBSQL");
+            if ($failure !== null) {
+                $e = $this->queryFailure($failure, 'UPSERT_MANY', $table, $columns, $sql, "DBSQL", extra: ['chunk' => $i]);
+                if ($this->throwsOnFailure(true)) {
+                    TransactionScope::markRollbackOnly($db);
+                    throw $e;
+                }
+                $error = $failure instanceof Throwable ? $failure->getMessage() : $failure;
                 return ['success' => 0, 'error' => $error, 'failedChunk' => $i] + $ret;
             }
 
@@ -782,7 +945,7 @@ class Utils
             $db->freeresult();
             return $ret;
         } else {
-            $this->Log->warning('Errore query: ' . $sql . "\r\n DB message: " . $db->error(), "DBSLC2");
+            $this->queryFailure((string)$db->error(), isset($req['delete']) ? 'DELETE' : 'SELECT', self::tableOf($req['from'] ?? ''), [], $sql, "DBSLC2", 'warning');
             $db->freeresult();
             return false;
         }
@@ -894,7 +1057,17 @@ class Utils
             );
         }
 
-        $queryResult = $db->query($sql);
+        $operation = isset($req['delete']) ? 'DELETE' : 'SELECT';
+        try {
+            $queryResult = $db->query($sql);
+        } catch (Exception $e) {
+            // Fuori da transaction() l'eccezione del driver risale come sempre
+            if (!TransactionScope::isActive($db)) {
+                throw $e;
+            }
+            TransactionScope::markRollbackOnly($db);
+            throw $this->queryFailure($e, $operation, self::tableOf($req['from'] ?? ''), [], $sql, "DBSLC2");
+        }
         if ($queryResult) {
             if (isset($req['delete'])) {
                 return [
@@ -951,11 +1124,16 @@ class Utils
             return $ret;
         }
 
-        $this->Log->error('Errore query: ' . $sql . "\r\n DB message: " . $db->error(), "DBSLC2");
+        $dbError = (string)$db->error();
+        $e = $this->queryFailure($dbError, $operation, self::tableOf($req['from'] ?? ''), [], $sql, "DBSLC2");
+        if ($this->throwsOnFailure(false)) {
+            TransactionScope::markRollbackOnly($db);
+            throw $e;
+        }
         $db->freeresult();
         return [
             "success" => false,
-            "error" => $db->error()
+            "error" => $dbError
         ];
     }
 
@@ -1227,6 +1405,22 @@ class Utils
 
 
     /**
+     * Messaggio di un'eccezione adatto ai log: per le eccezioni dei driver DB
+     * (mysqli_sql_exception, PDOException) i valori vengono tolti; le
+     * DbQueryException sono già pulite.
+     */
+    private static function loggableExceptionMessage(Throwable $e): string
+    {
+        if ($e instanceof DbQueryException) {
+            return $e->getMessage();
+        }
+        if (DbQueryException::isDriverException($e)) {
+            return DbQueryException::fromThrowable($e)->getMessage();
+        }
+        return $e->getMessage();
+    }
+
+    /**
      * @param $app
      * @param string $errorMessage
      * @return void
@@ -1258,7 +1452,9 @@ class Utils
             $logData = [
                 // Non "id": è un campo riservato GELF e Graylog rifiuterebbe il messaggio.
                 "errorId" => uniqid('', false),
-                "message" => $exception->getMessage(),
+                // Le eccezioni dei driver DB hanno valori nel messaggio (Duplicate
+                // entry 'mario@...', near '...', Key (email)=(...)): ripulito.
+                "message" => self::loggableExceptionMessage($exception),
                 "file" => $exception->getFile(),
                 "line" => $exception->getLine(),
                 "RequestURI" => $request->getUri()->getPath(),

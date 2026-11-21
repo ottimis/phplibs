@@ -16,6 +16,7 @@ A comprehensive PHP library of tools for developing modern and robust applicatio
   - [OGHttp](#oghttp)
   - [RouteController](#routecontroller)
   - [Validator](#validator)
+  - [ClientIp](#clientip)
 - [Enumerations](#enumerations)
 - [Middleware](#middleware)
 - [Usage Examples](#usage-examples)
@@ -108,6 +109,7 @@ createNew(string $dbname = ""): self                           // Create new ins
 startTransaction(): void                                      // Start a transaction
 commitTransaction(): void                                     // Commit current transaction
 rollbackTransaction(): void                                   // Rollback current transaction
+transaction(callable $fn): mixed                              // v9.1.0+: run $fn atomically, failed queries throw DbQueryException
 upsert(UPSERT_MODE $mode, string $table, array $ar, array $fieldWhere = [], $noUpdate = false): array    // Insert or update records
 select($req, $paging = array(), $sqlOnly = false): array|string   // Enhanced select with more features
 ```
@@ -164,6 +166,24 @@ $utils->upsert(
     ]
 );
 ```
+
+#### Transactions (v9.1.0+)
+
+`upsert()`/`upsertMany()` report a failed write as `success => 0` instead of throwing, so a `try/catch` around `startTransaction()`/`commitTransaction()` never sees it and commits partial data. Use `transaction()`:
+
+```php
+$orderId = $utils->transaction(function (Utils $u) use ($order, $lines) {
+    $id = $u->upsert(UPSERT_MODE::INSERT, 'orders', $order)['id'];
+    $u->upsertMany('order_lines', array_map(fn($l) => $l + ['id_order' => $id], $lines));
+    return $id;                       // returned by transaction() after COMMIT
+});
+// any failed query inside → ROLLBACK + DbQueryException (operation, table, columns, driver code; never the values)
+```
+
+- Inside `transaction()` every failed query throws `DbQueryException`: `upsert()`, `upsertMany()`, `select()`, raw `dataBase->query()` on the same connection. A failure **dooms** the transaction even if `$fn` catches it.
+- Nested `transaction()` calls (also from another `Utils` instance on the same connection) join the outer one. Legacy `startTransaction()`/`commitTransaction()` inside do nothing; `rollbackTransaction()` marks the transaction for rollback (the outer one then throws).
+- Outside `transaction()` nothing changes. `DB_STRICT_WRITES=true` makes `upsert()`/`upsertMany()` throw outside `transaction()` too (default off).
+- Error logs of `Utils` never contain values: operation, table, columns, driver code and the driver message with quoted values masked. The full query is logged only with `ENV=local`. `upsert()` still returns `sql` and `error`: do not send that array to the client.
 
 ### Logger
 
@@ -650,6 +670,19 @@ class UserController extends RouteController {
     }
 }
 ```
+
+### ClientIp
+
+v9.1.0+. Client IP behind proxies (ALB, nginx) that the client cannot spoof. Use it for rate limits and IP allowlists, never the first element of `X-Forwarded-For`.
+
+```php
+use ottimis\phplibs\ClientIp;
+
+$ip = ClientIp::resolve($request);           // PSR-7 request
+$ip = ClientIp::fromServer($_SERVER);        // without PSR-7
+```
+
+Starts from `REMOTE_ADDR`; only if it is a trusted proxy, walks `X-Forwarded-For` right to left skipping trusted proxies: the first untrusted address is the client. Missing, malformed or all-trusted header → `REMOTE_ADDR`; no `REMOTE_ADDR` → `''`. `TRUSTED_PROXIES` (comma separated CIDRs or IPs, IPv4/IPv6) replaces the default (loopback, private, `100.64.0.0/10`, link-local). With a CDN in front of the load balancer add its ranges.
 
 ## Enumerations
 
