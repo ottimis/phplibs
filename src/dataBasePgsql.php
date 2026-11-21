@@ -181,12 +181,7 @@ class dataBasePgsql implements DatabaseInterface, TransactionAwareInterface
         return substr($quoted, 1, -1);
     }
 
-    /*
-     * error() e lastErrorCodes() vengono da Traits\TransactionState: restituiscono
-     * la diagnostica dell'ultimo statement fallito catturata al momento
-     * dell'errore, altrimenti quella corrente del driver (sotto).
-     */
-    protected function driverErrorMessage(): string
+    public function error(): string|array
     {
         $info = $this->conn->errorInfo();
         if ($info[0] === '00000' || $info[0] === null) {
@@ -195,8 +190,21 @@ class dataBasePgsql implements DatabaseInterface, TransactionAwareInterface
         return $info[2] ?? '';
     }
 
+    /*
+     * Diagnostica per Traits\TransactionState, letta direttamente dal driver
+     * (non da error(), che una sottoclasse può ridefinire).
+     */
+    private function txDriverErrorMessage(): string
+    {
+        $info = $this->conn->errorInfo();
+        if ($info[0] === '00000' || $info[0] === null) {
+            return '';
+        }
+        return (string)($info[2] ?? '');
+    }
+
     /** @return array{0: string, 1: string} */
-    protected function driverErrorCodes(): array
+    private function txDriverErrorCodes(): array
     {
         $info = $this->conn->errorInfo();
         if (($info[0] ?? '00000') === '00000' || $info[0] === null) {
@@ -211,17 +219,17 @@ class dataBasePgsql implements DatabaseInterface, TransactionAwareInterface
      * hanno sempre fatto; dentro, si uniscono alla transazione gestita.
      */
 
-    protected function realBegin(): void
+    private function txRealBegin(): void
     {
         $this->conn->beginTransaction();
     }
 
-    protected function realCommit(): bool
+    private function txRealCommit(): bool
     {
         return $this->conn->commit();
     }
 
-    protected function realRollback(): void
+    private function txRealRollback(): void
     {
         $this->conn->rollBack();
     }
@@ -231,7 +239,7 @@ class dataBasePgsql implements DatabaseInterface, TransactionAwareInterface
      * query successive falliscono con 25P02, mai in autocommit): la chiude
      * certamente solo la perdita della connessione o lo spegnimento del server.
      */
-    protected function classifyFailure(string $driverCode, string $sqlState): TX_FAILURE
+    private function txClassifyFailure(string $driverCode, string $sqlState): TX_FAILURE
     {
         return str_starts_with($sqlState, '08') || in_array($sqlState, ['57P01', '57P02', '57P03'], true)
             ? TX_FAILURE::TRANSACTION_ENDED

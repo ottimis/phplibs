@@ -50,7 +50,7 @@ final class LeakyFakeDb implements DatabaseInterface, TransactionAwareInterface
     {
         return $this->runStatement($sql, fn() => $this->exec($sql));
     }
-    protected function classifyFailure(string $driverCode, string $sqlState): TX_FAILURE { return TX_FAILURE::STATEMENT; }
+    private function txClassifyFailure(string $driverCode, string $sqlState): TX_FAILURE { return TX_FAILURE::STATEMENT; }
     private function exec(string $sql): mixed
     {
         if (str_contains($sql, SENTINEL)) {
@@ -71,11 +71,12 @@ final class LeakyFakeDb implements DatabaseInterface, TransactionAwareInterface
     public function affectedRows(): int|string { return 1; }
     public function insert_id(): int|string { return 1; }
     public function real_escape_string(string $param): string { return str_replace("'", "\\'", $param); }
-    protected function realBegin(): void {}
-    protected function realCommit(): bool { return true; }
-    protected function realRollback(): void {}
-    protected function driverErrorCodes(): array { return $this->lastError === '' ? ['', ''] : ['1062', '23000']; }
-    protected function driverErrorMessage(): string { return $this->lastError; }
+    private function txRealBegin(): void {}
+    private function txRealCommit(): bool { return true; }
+    private function txRealRollback(): void {}
+    private function txDriverErrorCodes(): array { return $this->lastError === '' ? ['', ''] : ['1062', '23000']; }
+    private function txDriverErrorMessage(): string { return $this->lastError; }
+    public function error(): string|array { return $this->lastError; }
     public function close(): bool { return true; }
     public function freeresult(mixed $result = null): void {}
     public function getDriver(): string { return 'mysql'; }

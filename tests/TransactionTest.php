@@ -83,7 +83,7 @@ final class TxFakeDb implements DatabaseInterface, TransactionAwareInterface
             return true;
         });
     }
-    protected function classifyFailure(string $driverCode, string $sqlState): TX_FAILURE
+    private function txClassifyFailure(string $driverCode, string $sqlState): TX_FAILURE
     {
         return match ($driverCode) {
             '1213' => TX_FAILURE::TRANSACTION_ENDED,
@@ -93,7 +93,7 @@ final class TxFakeDb implements DatabaseInterface, TransactionAwareInterface
     }
     /** Simulates a later driver operation overwriting the driver's error state. */
     public function clobberDriverError(): void { $this->lastError = $this->lastErrno = $this->lastState = ''; }
-    protected function realBegin(): void
+    private function txRealBegin(): void
     {
         $this->begins++;
         if ($this->inTx) {                     // MySQL: implicit commit
@@ -102,7 +102,7 @@ final class TxFakeDb implements DatabaseInterface, TransactionAwareInterface
         }
         $this->inTx = true;
     }
-    protected function realCommit(): bool
+    private function txRealCommit(): bool
     {
         $this->commits++;
         if ($this->commitFails) {              // mysqli_commit() false with report off
@@ -115,14 +115,15 @@ final class TxFakeDb implements DatabaseInterface, TransactionAwareInterface
         $this->inTx = false;
         return true;
     }
-    protected function realRollback(): void
+    private function txRealRollback(): void
     {
         $this->rollbacks++;
         $this->pending = [];
         $this->inTx = false;
     }
-    protected function driverErrorCodes(): array { return [$this->lastErrno, $this->lastState]; }
-    protected function driverErrorMessage(): string { return $this->lastError; }
+    private function txDriverErrorCodes(): array { return [$this->lastErrno, $this->lastState]; }
+    private function txDriverErrorMessage(): string { return $this->lastError; }
+    public function error(): string|array { return $this->lastError; }
     public function fetchassoc(mixed $result = null): array|false|null { return null; }
     public function fetcharray(mixed $result = null): false|array|null { return null; }
     public function fetchobject(mixed $result = null): object|false|null { return null; }
@@ -349,7 +350,7 @@ $u->startTransaction();
 $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'L0']);
 $res = $u->upsert(UPSERT_MODE::UPDATE, 'items', ['code' => 'DEADLOCK'], ['id' => 1]);
 check('legacy deadlock: legacy behaviour unchanged (success 0, no exception)', $res['success'], 0);
-check('legacy deadlock: connection no longer considers the transaction open', $db->inTransaction(), false);
+check('legacy deadlock: connection no longer considers the transaction open', $db->txIsOpen(), false);
 $e = caught(fn() => $u->transaction(function (Utils $u) {
     $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'M1']);
     throw new RuntimeException('fail after write');
@@ -367,7 +368,7 @@ $u->startTransaction();
 $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'L0']);
 $res = $u->upsert(UPSERT_MODE::UPDATE, 'items', ['code' => 'LOCKTIMEOUT'], ['id' => 1]);
 check('legacy 1205: legacy behaviour unchanged (success 0)', $res['success'], 0);
-check('legacy 1205: still considered open (not known to be closed)', $db->inTransaction(), true);
+check('legacy 1205: still considered open (not known to be closed)', $db->txIsOpen(), true);
 $e = caught(fn() => $u->transaction(fn(Utils $u) => $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'M1'])));
 check('legacy 1205: transaction() refuses instead of BEGIN or join', [$e instanceof DbQueryException ? $e->getOperation() : null, str_contains((string)$e?->getMessage(), 'may still be open after error 1205')], ['BEGIN', true]);
 check('legacy 1205: no BEGIN issued, nothing written by transaction()', [$db->begins, $db->committed, count($db->pending)], [1, [], 1]);
@@ -394,9 +395,10 @@ $u->startTransaction();
 $res = $u->upsert(UPSERT_MODE::UPDATE, 'items', ['code' => 'LOCKTIMEOUT'], ['id' => 1]);
 check('report off: upsert error is the driver message', $res['error'], 'Lock wait timeout exceeded; try restarting transaction');
 $db->clobberDriverError();
-check('diagnostics survive later driver operations', [$db->error(), $db->lastErrorCodes()], ['Lock wait timeout exceeded; try restarting transaction', ['1205', 'HY000']]);
+check('internal diagnostics survive later driver operations', $db->txLastFailure(), ['code' => '1205', 'state' => 'HY000', 'message' => 'Lock wait timeout exceeded; try restarting transaction']);
+check('error() stays the live driver API (9.0.1 semantics)', $db->error(), '');
 $u->rollbackTransaction();
-check('after rollback error() reflects the driver again', $db->error(), '');
+check('after rollback no internal failure recorded', $db->txLastFailure(), null);
 
 // --- 8d. transaction() inside a LEGACY transaction joins it ---
 $db = new TxFakeDb();
@@ -420,7 +422,7 @@ check('legacy outer, inner fails: exception propagates, nothing committed yet', 
 $res = $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'L1']);
 check('legacy outer, inner failed: later legacy write refused (success 0)', $res['success'], 0);
 $e = caught(fn() => $u->commitTransaction());
-check('legacy outer, inner failed: legacy commit throws and rolls back', [$e instanceof DbQueryException, $db->committed, $db->rollbacks, $db->inTransaction()], [true, [], 1, false]);
+check('legacy outer, inner failed: legacy commit throws and rolls back', [$e instanceof DbQueryException, $db->committed, $db->rollbacks, $db->txIsOpen()], [true, [], 1, false]);
 $u->startTransaction();
 $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'fresh']);
 $u->commitTransaction();
@@ -432,7 +434,7 @@ $u->startTransaction();
 $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'L0']);
 caught(fn() => $u->transaction(fn() => throw new RuntimeException('inner')));
 $u->rollbackTransaction();
-check('legacy outer, inner failed: legacy rollback is the real rollback', [$db->rollbacks, $db->committed, $db->inTransaction()], [1, [], false]);
+check('legacy outer, inner failed: legacy rollback is the real rollback', [$db->rollbacks, $db->committed, $db->txIsOpen()], [1, [], false]);
 
 // --- 8e. commit failure reported as false (mysqli_report off) ---
 $db = new TxFakeDb();
@@ -440,7 +442,7 @@ $db->commitFails = true;
 $u = txUtils($ref, $db);
 $e = caught(fn() => $u->transaction(fn(Utils $u) => $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'A1'])));
 check('commit false: transaction() throws COMMIT', $e instanceof DbQueryException ? $e->getOperation() : null, 'COMMIT');
-check('commit false: state reset', $db->inTransaction(), false);
+check('commit false: state reset', $db->txIsOpen(), false);
 
 // --- 8f. adapter without TransactionAwareInterface ---
 $u = txUtils($ref, new PlainFakeDb());

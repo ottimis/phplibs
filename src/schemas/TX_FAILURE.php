@@ -4,7 +4,7 @@ namespace ottimis\phplibs\schemas;
 
 /**
  * Effetto di uno statement fallito sulla transazione aperta, deciso solo da
- * codice del driver e SQLSTATE (vedi TransactionState::classifyFailure()).
+ * codice del driver e SQLSTATE (vedi txClassifyFailure() dei driver e Traits\TransactionState).
  */
 enum TX_FAILURE
 {

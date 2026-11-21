@@ -109,16 +109,16 @@ class Utils
             throw new \LogicException(get_class($db) . ' does not implement ' . TransactionAwareInterface::class . ': transaction() is not available');
         }
 
-        $opened = $db->beginManaged();
+        $opened = $db->txBegin();
         try {
             $result = $fn($this);
         } catch (Throwable $e) {
-            $db->endManaged($opened, $e);
+            $db->txEnd($opened, $e);
             throw $e;
         }
 
         try {
-            $db->endManaged($opened);
+            $db->txEnd($opened);
         } catch (DbQueryException $e) {
             $this->Log->error($e->getMessage(), "DBTRX");
             throw $e;
@@ -133,40 +133,44 @@ class Utils
      */
     private function throwsOnFailure(bool $write): bool
     {
-        return $this->isManaged()
+        return $this->inManagedTransaction()
             || ($write && Env::flag('DB_STRICT_WRITES'));
     }
 
-    private function isManaged(): bool
+    private function inManagedTransaction(): bool
     {
-        return $this->dataBase instanceof TransactionAwareInterface && $this->dataBase->isManaged();
+        return $this->dataBase instanceof TransactionAwareInterface && $this->dataBase->txIsManaged();
     }
 
     /** Condanna la transazione gestita dopo un errore rilevato da Utils (no-op fuori). */
     private function doomManaged(): void
     {
-        if ($this->isManaged()) {
-            $this->dataBase->markRollbackOnly('a query failed');
+        if ($this->inManagedTransaction()) {
+            $this->dataBase->txMarkRollbackOnly('a query failed');
         }
     }
 
     /**
      * Logga una query fallita SENZA valori (operazione, tabella, colonne,
      * codici e descrizione fissa dai codici) e restituisce l'eccezione.
-     * La query completa va nei log solo con Env::isLocal().
      *
-     * @param Throwable|string $error eccezione del driver o messaggio di $db->error()
+     * Usa solo la diagnostica interna (l'eccezione del driver, o quella
+     * catturata dalla connessione al momento dell'errore): il valore di
+     * error() dell'API storica non viene letto né trasformato qui, così il
+     * campo `error` restituito al chiamante resta quello di sempre (anche un
+     * array, per gli adapter che lo restituiscono).
+     * Messaggio originale del driver e query completa solo con Env::isLocal().
+     *
+     * @param Throwable|null $exception eccezione del driver; null = errore riportato con false
      * @param list<string> $columns
      */
-    private function queryFailure(Throwable|string $error, string $operation, string $table, array $columns, string $sql, string $code, string $level = 'error', array $extra = []): DbQueryException
+    private function queryFailure(?Throwable $exception, string $operation, string $table, array $columns, string $sql, string $code, string $level = 'error', array $extra = []): DbQueryException
     {
-        if ($error instanceof Throwable) {
-            $e = DbQueryException::fromThrowable($error, $operation, $table, $columns, $sql);
+        $failure = $this->dataBase instanceof TransactionAwareInterface ? $this->dataBase->txLastFailure() : null;
+        if ($exception !== null) {
+            $e = DbQueryException::fromThrowable($exception, $operation, $table, $columns, $sql);
         } else {
-            [$driverCode, $sqlState] = method_exists($this->dataBase, 'lastErrorCodes')
-                ? $this->dataBase->lastErrorCodes()
-                : ['', ''];
-            $e = DbQueryException::fromCodes($driverCode, $sqlState, $operation, $table, $columns, $sql);
+            $e = DbQueryException::fromCodes($failure['code'] ?? '', $failure['state'] ?? '', $operation, $table, $columns, $sql);
         }
 
         $data = [
@@ -180,8 +184,12 @@ class Utils
         // testo (il driver local di Logger scrive solo il testo, non $data)
         $note = $e->getMessage();
         if (Env::isLocal()) {
-            $raw = $error instanceof Throwable ? $error->getMessage() : $error;
-            if ($raw !== '' && !$error instanceof DbQueryException) {
+            $raw = match (true) {
+                $exception instanceof DbQueryException => '',
+                $exception !== null => $exception->getMessage(),
+                default => (string)($failure['message'] ?? ''),
+            };
+            if ($raw !== '') {
                 $note .= ' Driver: ' . $raw;
             }
             if ($sql !== '') {
@@ -271,19 +279,21 @@ class Utils
                 $ret['success'] = 1;
                 return $ret;
             }
-            $failure = (string)$db->error();
-        } catch (Exception $e) {
-            $failure = $e;
+            // Formato storico: quello che restituisce error() dell'adapter, senza conversioni
+            $exception = null;
+            $publicError = $db->error();
+        } catch (Exception $exception) {
+            $publicError = $exception->getMessage();
         }
 
         // Log senza valori; il valore di ritorno resta quello storico (sql ed error inclusi)
-        $e = $this->queryFailure($failure, $mode === UPSERT_MODE::INSERT ? 'INSERT' : 'UPDATE', $table, array_keys($ar), $sql ?? '', "DBSQL");
+        $e = $this->queryFailure($exception, $mode === UPSERT_MODE::INSERT ? 'INSERT' : 'UPDATE', $table, array_keys($ar), $sql ?? '', "DBSQL");
         if ($this->throwsOnFailure(true)) {
             $this->doomManaged();
             throw $e;
         }
         $ret['success'] = 0;
-        $ret['error'] = $failure instanceof Throwable ? $failure->getMessage() : $failure;
+        $ret['error'] = $publicError;
         return $ret;
     }
 
@@ -355,24 +365,27 @@ class Utils
 
         foreach (array_chunk($rows, $chunkSize) as $i => $chunk) {
             $sql = '';
-            $failure = null;
+            $exception = null;
+            $failed = false;
             try {
                 $sql = $this->buildUpsertManySql($table, $columns, $chunk, $noUpdate, $conflictKeys, $mysql['rowAlias'] ?? false);
                 $r = $db->query($sql);
                 if (!$r) {
-                    $failure = (string)$db->error();
+                    $failed = true;
+                    // Formato storico: quello che restituisce error() dell'adapter, senza conversioni
+                    $publicError = $db->error();
                 }
-            } catch (Exception $e) {
-                $failure = $e;
+            } catch (Exception $exception) {
+                $failed = true;
+                $publicError = $exception->getMessage();
             }
-            if ($failure !== null) {
-                $e = $this->queryFailure($failure, 'UPSERT_MANY', $table, $columns, $sql, "DBSQL", extra: ['chunk' => $i]);
+            if ($failed) {
+                $e = $this->queryFailure($exception, 'UPSERT_MANY', $table, $columns, $sql, "DBSQL", extra: ['chunk' => $i]);
                 if ($this->throwsOnFailure(true)) {
                     $this->doomManaged();
                     throw $e;
                 }
-                $error = $failure instanceof Throwable ? $failure->getMessage() : $failure;
-                return ['success' => 0, 'error' => $error, 'failedChunk' => $i] + $ret;
+                return ['success' => 0, 'error' => $publicError, 'failedChunk' => $i] + $ret;
             }
 
             $affected = (int)$db->affectedRows();
@@ -923,7 +936,7 @@ class Utils
             $db->freeresult();
             return $ret;
         } else {
-            $this->queryFailure((string)$db->error(), isset($req['delete']) ? 'DELETE' : 'SELECT', self::tableOf($req['from'] ?? ''), [], $sql, "DBSLC2", 'warning');
+            $this->queryFailure(null, isset($req['delete']) ? 'DELETE' : 'SELECT', self::tableOf($req['from'] ?? ''), [], $sql, "DBSLC2", 'warning');
             $db->freeresult();
             return false;
         }
@@ -1040,7 +1053,7 @@ class Utils
             $queryResult = $db->query($sql);
         } catch (Exception $e) {
             // Fuori da transaction() l'eccezione del driver risale come sempre
-            if (!$this->isManaged()) {
+            if (!$this->inManagedTransaction()) {
                 throw $e;
             }
             $this->doomManaged();
@@ -1102,8 +1115,9 @@ class Utils
             return $ret;
         }
 
-        $dbError = (string)$db->error();
-        $e = $this->queryFailure($dbError, $operation, self::tableOf($req['from'] ?? ''), [], $sql, "DBSLC2");
+        // Formato storico: quello che restituisce error() dell'adapter, senza conversioni
+        $dbError = $db->error();
+        $e = $this->queryFailure(null, $operation, self::tableOf($req['from'] ?? ''), [], $sql, "DBSLC2");
         if ($this->throwsOnFailure(false)) {
             $this->doomManaged();
             throw $e;

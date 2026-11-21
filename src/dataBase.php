@@ -123,18 +123,27 @@ class dataBase implements DatabaseInterface, TransactionAwareInterface
         return (mysqli_close($this->conn));
     }
 
-    /*
-     * error() e lastErrorCodes() vengono da Traits\TransactionState: restituiscono
-     * la diagnostica dell'ultimo statement fallito catturata al momento
-     * dell'errore, altrimenti quella corrente del driver (sotto).
+    /**
+     * String description of the last error and return mysqli_error() result
+     *
+     * @return string
      */
-    protected function driverErrorMessage(): string
+    public function error(): string
+    {
+        return (mysqli_error($this->conn));
+    }
+
+    /*
+     * Diagnostica per Traits\TransactionState, letta direttamente dal driver
+     * (non da error(), che una sottoclasse può ridefinire).
+     */
+    private function txDriverErrorMessage(): string
     {
         return mysqli_error($this->conn);
     }
 
     /** @return array{0: string, 1: string} */
-    protected function driverErrorCodes(): array
+    private function txDriverErrorCodes(): array
     {
         $errno = mysqli_errno($this->conn);
         return $errno ? [(string)$errno, (string)mysqli_sqlstate($this->conn)] : ['', ''];
@@ -146,17 +155,17 @@ class dataBase implements DatabaseInterface, TransactionAwareInterface
      * hanno sempre fatto; dentro, si uniscono alla transazione gestita.
      */
 
-    protected function realBegin(): void
+    private function txRealBegin(): void
     {
         mysqli_begin_transaction($this->conn);
     }
 
-    protected function realCommit(): bool
+    private function txRealCommit(): bool
     {
         return mysqli_commit($this->conn);
     }
 
-    protected function realRollback(): void
+    private function txRealRollback(): void
     {
         mysqli_rollback($this->conn);
     }
@@ -172,7 +181,7 @@ class dataBase implements DatabaseInterface, TransactionAwareInterface
      *    transazione aperta) → incerto;
      *  - tutto il resto: annullato solo lo statement.
      */
-    protected function classifyFailure(string $driverCode, string $sqlState): TX_FAILURE
+    private function txClassifyFailure(string $driverCode, string $sqlState): TX_FAILURE
     {
         if ($driverCode === '1213' || $sqlState === '40001' || str_starts_with($sqlState, '08')
             || in_array($driverCode, ['1927', '2006', '2013', '2055', '4031'], true)) {
@@ -218,7 +227,7 @@ class dataBase implements DatabaseInterface, TransactionAwareInterface
     {
         return $this->runStatement($sql, function () use ($sql) {
             $ok = mysqli_multi_query($this->conn, $sql);
-            if ($ok === false || !$this->isManaged()) {
+            if ($ok === false || !$this->txIsManaged()) {
                 return $ok;
             }
             do {

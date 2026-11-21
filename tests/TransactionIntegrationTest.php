@@ -262,7 +262,7 @@ foreach ($targets as $driver => $conf) {
         mysqli_rollback($b);
         mysqli_close($b);
         check('mysql legacy deadlock: legacy upsert unchanged (success 0)', $res['success'], 0);
-        check('mysql legacy deadlock: connection no longer in a transaction', $u->dataBase->inTransaction(), false);
+        check('mysql legacy deadlock: connection no longer in a transaction', $u->dataBase->txIsOpen(), false);
         $e = caught(fn() => $u->transaction(function (Utils $u) {
             $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'after-legacy-deadlock'], [], true);
             throw new RuntimeException('fail after write');
@@ -316,7 +316,7 @@ foreach ($targets as $driver => $conf) {
             $res = $u->upsert(UPSERT_MODE::INSERT, 'it_lock', ['id' => 1], [], true);
             mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
             check("mysql MDL timeout ($label): legacy upsert unchanged (success 0)", $res['success'], 0);
-            check("mysql MDL timeout ($label): diagnostics kept", [$res['error'] !== '', $u->dataBase->lastErrorCodes()[0]], [true, '1205']);
+            check("mysql MDL timeout ($label): diagnostics kept", [$res['error'] !== '', $u->dataBase->txLastFailure()['code'] ?? null], [true, '1205']);
             $e = caught(fn() => $u->transaction(function (Utils $u) {
                 $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'managed'], [], true);
                 throw new RuntimeException('fail');

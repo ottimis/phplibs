@@ -21,9 +21,9 @@ use Throwable;
  *
  * Lo stato segue quello che è successo davvero nel database, distinguendo
  * il certo dall'incerto. Ogni statement passa da runStatement(), che su
- * errore registra SUBITO la diagnostica (codice, SQLSTATE, messaggio: prima
- * di qualsiasi altra operazione, che la cancellerebbe) e la classifica dai
- * soli codici (TX_FAILURE):
+ * errore registra SUBITO la diagnostica interna (codice, SQLSTATE, messaggio:
+ * prima di qualsiasi altra operazione) e la classifica dai soli codici
+ * (TX_FAILURE):
  *  - STATEMENT: la transazione è ancora aperta;
  *  - TRANSACTION_ENDED (deadlock, connessione persa): una transazione legacy
  *    risulta chiusa, una transaction() successiva fa il suo BEGIN;
@@ -35,9 +35,17 @@ use Throwable;
  * In una transazione gestita ogni errore la condanna e il rollback finale è
  * corretto in tutti e tre i casi.
  *
- * Chi usa il trait fornisce le tre operazioni reali, la lettura della
- * diagnostica del driver, la classificazione (classifyFailure()) e fa passare
- * OGNI statement da runStatement().
+ * Compatibilità con le sottoclassi dei driver: il trait aggiunge alla classe
+ * solo i metodi pubblici dell'interfaccia (prefisso `tx`) e i tre metodi
+ * storici start/commit/rollbackTransaction() con la firma di sempre. Tutto il
+ * resto è private, quindi invisibile a una sottoclasse di progetto (che può
+ * avere metodi con lo stesso nome senza conflitti). La diagnostica interna è
+ * separata dall'API storica: error() resta quella del driver, con firma e
+ * formato invariati.
+ *
+ * Chi usa il trait implementa (private) le tre operazioni reali, la lettura
+ * della diagnostica del driver e la classificazione, e fa passare OGNI
+ * statement da runStatement().
  */
 trait TransactionState
 {
@@ -47,108 +55,30 @@ trait TransactionState
     private string $txDoomReason = '';
     /** Transazione legacy forse chiusa dal server: codice dell'errore che l'ha resa incerta. */
     private ?string $txUncertainAfter = null;
-    /** Diagnostica dell'ultimo statement fallito, catturata al momento dell'errore. */
-    private ?array $lastFailure = null;
+    /** Diagnostica interna dell'ultimo statement fallito, catturata al momento dell'errore. */
+    private ?array $txFailure = null;
 
     /** BEGIN reale. */
-    abstract protected function realBegin(): void;
+    abstract private function txRealBegin(): void;
 
     /** COMMIT reale: false se il driver segnala il fallimento senza eccezione. */
-    abstract protected function realCommit(): bool;
+    abstract private function txRealCommit(): bool;
 
     /** ROLLBACK reale. */
-    abstract protected function realRollback(): void;
+    abstract private function txRealRollback(): void;
 
     /** [codice driver, SQLSTATE] correnti del driver ('' se nessun errore). */
-    abstract protected function driverErrorCodes(): array;
+    abstract private function txDriverErrorCodes(): array;
 
-    /** Messaggio d'errore corrente del driver ('' se nessun errore). */
-    abstract protected function driverErrorMessage(): string;
+    /** Messaggio d'errore corrente del driver, come stringa ('' se nessun errore). */
+    abstract private function txDriverErrorMessage(): string;
 
     /** Effetto dell'errore sulla transazione aperta, dai soli codici, senza interrogare il server. */
-    abstract protected function classifyFailure(string $driverCode, string $sqlState): TX_FAILURE;
+    abstract private function txClassifyFailure(string $driverCode, string $sqlState): TX_FAILURE;
 
-    /**
-     * Messaggio d'errore dell'ultimo statement fallito, catturato al momento
-     * dell'errore (nessuna operazione successiva della libreria lo altera);
-     * fuori dagli statement quello corrente del driver.
+    /*
+     * --- API storica: firme e comportamento di 9.0.1 fuori da transaction() ---
      */
-    public function error(): string
-    {
-        return $this->lastFailure['message'] ?? $this->driverErrorMessage();
-    }
-
-    /**
-     * [codice driver, SQLSTATE] dell'ultimo statement fallito, catturati al
-     * momento dell'errore; fuori dagli statement quelli correnti del driver.
-     *
-     * @return array{0: string, 1: string}
-     */
-    public function lastErrorCodes(): array
-    {
-        return $this->lastFailure !== null
-            ? [$this->lastFailure['code'], $this->lastFailure['state']]
-            : $this->driverErrorCodes();
-    }
-
-    /**
-     * Unico percorso di esecuzione degli statement: rifiuta le query su una
-     * transazione condannata, aggiorna lo stato su ogni errore (anche fuori da
-     * transaction()) e, in modalità gestita, trasforma l'errore in
-     * DbQueryException. Fuori da transaction() l'esito resta quello del driver
-     * (eccezione originale o false).
-     *
-     * @param callable(): mixed $exec chiamata al driver; false = errore senza eccezione
-     */
-    protected function runStatement(string $sql, callable $exec): mixed
-    {
-        $this->guardQuery($sql);
-        $this->lastFailure = null;
-        try {
-            $result = $exec();
-        } catch (\mysqli_sql_exception|\PDOException $e) {
-            // Diagnostica catturata prima di qualsiasi altra operazione
-            [$code, $state] = DbQueryException::codesOf($e);
-            $this->lastFailure = ['code' => $code, 'state' => $state, 'message' => $e->getMessage()];
-            $this->statementFailed($code, $state);
-            if ($this->txManagedDepth > 0) {
-                throw DbQueryException::fromCodes($code, $state, sql: $sql);
-            }
-            throw $e;
-        }
-        if ($result === false) {
-            [$code, $state] = $this->driverErrorCodes();
-            $this->lastFailure = ['code' => $code, 'state' => $state, 'message' => $this->driverErrorMessage()];
-            $this->statementFailed($code, $state);
-            if ($this->txManagedDepth > 0) {
-                throw DbQueryException::fromCodes($code, $state, sql: $sql);
-            }
-        }
-        return $result;
-    }
-
-    private function statementFailed(string $code, string $state): void
-    {
-        if (!$this->txOpen) {
-            return;
-        }
-        $effect = $this->classifyFailure($code, $state);
-        if ($this->txManagedDepth > 0) {
-            $this->markRollbackOnly(match ($effect) {
-                TX_FAILURE::TRANSACTION_ENDED => 'the server rolled back the transaction',
-                TX_FAILURE::UNCERTAIN => 'the transaction may have been rolled back by the server',
-                TX_FAILURE::STATEMENT => 'a query failed',
-            });
-            return;
-        }
-        // Legacy: il codice esistente continua esattamente come prima; cambia
-        // solo ciò che la libreria sa della transazione.
-        match ($effect) {
-            TX_FAILURE::TRANSACTION_ENDED => $this->resetTransactionState(),
-            TX_FAILURE::UNCERTAIN => $this->txUncertainAfter = $code !== '' ? $code : ($state !== '' ? $state : 'unknown error'),
-            TX_FAILURE::STATEMENT => null,
-        };
-    }
 
     public function startTransaction(): void
     {
@@ -160,10 +90,10 @@ trait TransactionState
             // Un BEGIN su MySQL committerebbe la transazione condannata
             throw $this->abortedException('BEGIN');
         }
-        $this->lastFailure = null;
+        $this->txFailure = null;
         // Legacy: il BEGIN annidato resta quello di sempre; dopo, sul server
         // c'è certamente una transazione aperta
-        $this->realBegin();
+        $this->txRealBegin();
         $this->txOpen = true;
         $this->txUncertainAfter = null;
     }
@@ -178,10 +108,10 @@ trait TransactionState
             $this->rollbackQuietly();
             throw $e;
         }
-        $this->lastFailure = null;   // da qui error() torna a riflettere il driver, come prima
+        $this->txFailure = null;
         try {
             // Legacy: come prima, il false di un commit fallito non è un'eccezione
-            $this->realCommit();
+            $this->txRealCommit();
         } finally {
             $this->resetTransactionState();
         }
@@ -190,18 +120,22 @@ trait TransactionState
     public function rollbackTransaction(): void
     {
         if ($this->txManagedDepth > 0) {
-            $this->markRollbackOnly('rollbackTransaction() called inside transaction()');
+            $this->txMarkRollbackOnly('rollbackTransaction() called inside transaction()');
             return;
         }
-        $this->lastFailure = null;
+        $this->txFailure = null;
         try {
-            $this->realRollback();
+            $this->txRealRollback();
         } finally {
             $this->resetTransactionState();
         }
     }
 
-    public function beginManaged(): bool
+    /*
+     * --- TransactionAwareInterface ---
+     */
+
+    public function txBegin(): bool
     {
         if ($this->txDoomed) {
             throw $this->abortedException('BEGIN');
@@ -214,23 +148,23 @@ trait TransactionState
                     . ': end it with commitTransaction() or rollbackTransaction() before transaction()'
             );
         }
-        $this->lastFailure = null;
+        $this->txFailure = null;
         if ($this->txOpen) {
             $this->txManagedDepth++;
             return false;
         }
-        $this->realBegin();
+        $this->txRealBegin();
         $this->txOpen = true;
         $this->txManagedDepth = 1;
         return true;
     }
 
-    public function endManaged(bool $opened, ?Throwable $error = null): void
+    public function txEnd(bool $opened, ?Throwable $error = null): void
     {
         $this->txManagedDepth = max(0, $this->txManagedDepth - 1);
 
         if ($error !== null) {
-            $this->markRollbackOnly('an exception was thrown inside transaction()');
+            $this->txMarkRollbackOnly('an exception was thrown inside transaction()');
             if ($opened) {
                 $this->rollbackQuietly();
             }
@@ -246,15 +180,15 @@ trait TransactionState
             throw $e;
         }
 
-        $this->lastFailure = null;
+        $this->txFailure = null;
         try {
-            $ok = $this->realCommit();
+            $ok = $this->txRealCommit();
         } catch (Throwable $e) {
             $this->rollbackQuietly();
             throw DbQueryException::fromThrowable($e, 'COMMIT');
         }
         if (!$ok) {
-            [$code, $state] = $this->driverErrorCodes();
+            [$code, $state] = $this->txDriverErrorCodes();
             $e = DbQueryException::fromCodes($code, $state, 'COMMIT');
             $this->rollbackQuietly();
             throw $e;
@@ -262,17 +196,17 @@ trait TransactionState
         $this->resetTransactionState();
     }
 
-    public function isManaged(): bool
+    public function txIsManaged(): bool
     {
         return $this->txManagedDepth > 0;
     }
 
-    public function inTransaction(): bool
+    public function txIsOpen(): bool
     {
         return $this->txOpen;
     }
 
-    public function markRollbackOnly(string $reason): void
+    public function txMarkRollbackOnly(string $reason): void
     {
         if (!$this->txOpen || $this->txDoomed) {
             return;
@@ -281,16 +215,76 @@ trait TransactionState
         $this->txDoomReason = $reason;
     }
 
-    /**
-     * Chiamata da runStatement() prima di ogni statement: una transazione condannata non accetta
-     * altre query (dopo un deadlock MySQL l'ha già annullata e le scritture
-     * successive andrebbero in autocommit; PostgreSQL le rifiuterebbe comunque).
+    public function txLastFailure(): ?array
+    {
+        return $this->txFailure;
+    }
+
+    /*
+     * --- Interni ---
      */
-    protected function guardQuery(string $sql): void
+
+    /**
+     * Unico percorso di esecuzione degli statement: rifiuta le query su una
+     * transazione condannata, registra la diagnostica e aggiorna lo stato su
+     * ogni errore (anche fuori da transaction()) e, in modalità gestita,
+     * trasforma l'errore in DbQueryException. Fuori da transaction() l'esito
+     * resta quello del driver (eccezione originale o false).
+     *
+     * @param callable(): mixed $exec chiamata al driver; false = errore senza eccezione
+     */
+    private function runStatement(string $sql, callable $exec): mixed
     {
         if ($this->txDoomed) {
+            // Dopo un deadlock MySQL ha già annullato la transazione: le scritture
+            // successive andrebbero in autocommit (PostgreSQL le rifiuterebbe comunque)
             throw $this->abortedException(DbQueryException::describe($sql)[0]);
         }
+        $this->txFailure = null;
+        try {
+            $result = $exec();
+        } catch (\mysqli_sql_exception|\PDOException $e) {
+            // Diagnostica catturata prima di qualsiasi altra operazione
+            [$code, $state] = DbQueryException::codesOf($e);
+            $this->txFailure = ['code' => $code, 'state' => $state, 'message' => $e->getMessage()];
+            $this->statementFailed($code, $state);
+            if ($this->txManagedDepth > 0) {
+                throw DbQueryException::fromCodes($code, $state, sql: $sql);
+            }
+            throw $e;
+        }
+        if ($result === false) {
+            [$code, $state] = $this->txDriverErrorCodes();
+            $this->txFailure = ['code' => $code, 'state' => $state, 'message' => $this->txDriverErrorMessage()];
+            $this->statementFailed($code, $state);
+            if ($this->txManagedDepth > 0) {
+                throw DbQueryException::fromCodes($code, $state, sql: $sql);
+            }
+        }
+        return $result;
+    }
+
+    private function statementFailed(string $code, string $state): void
+    {
+        if (!$this->txOpen) {
+            return;
+        }
+        $effect = $this->txClassifyFailure($code, $state);
+        if ($this->txManagedDepth > 0) {
+            $this->txMarkRollbackOnly(match ($effect) {
+                TX_FAILURE::TRANSACTION_ENDED => 'the server rolled back the transaction',
+                TX_FAILURE::UNCERTAIN => 'the transaction may have been rolled back by the server',
+                TX_FAILURE::STATEMENT => 'a query failed',
+            });
+            return;
+        }
+        // Legacy: il codice esistente continua esattamente come prima; cambia
+        // solo ciò che la libreria sa della transazione.
+        match ($effect) {
+            TX_FAILURE::TRANSACTION_ENDED => $this->resetTransactionState(),
+            TX_FAILURE::UNCERTAIN => $this->txUncertainAfter = $code !== '' ? $code : ($state !== '' ? $state : 'unknown error'),
+            TX_FAILURE::STATEMENT => null,
+        };
     }
 
     private function abortedException(string $operation): DbQueryException
@@ -304,7 +298,7 @@ trait TransactionState
     private function rollbackQuietly(): void
     {
         try {
-            $this->realRollback();
+            $this->txRealRollback();
         } catch (Throwable $e) {
             error_log(DbQueryException::fromThrowable($e, 'ROLLBACK')->getMessage());
         } finally {
