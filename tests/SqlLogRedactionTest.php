@@ -30,6 +30,7 @@ use ottimis\phplibs\DbQueryException;
 use ottimis\phplibs\Interfaces\DatabaseInterface;
 use ottimis\phplibs\Interfaces\TransactionAwareInterface;
 use ottimis\phplibs\Traits\TransactionState;
+use ottimis\phplibs\schemas\TX_FAILURE;
 use ottimis\phplibs\Logger;
 use ottimis\phplibs\Redactor;
 use ottimis\phplibs\schemas\UPSERT_MODE;
@@ -49,7 +50,7 @@ final class LeakyFakeDb implements DatabaseInterface, TransactionAwareInterface
     {
         return $this->runStatement($sql, fn() => $this->exec($sql));
     }
-    protected function serverEndedTransaction(string $driverCode, string $sqlState): bool { return false; }
+    protected function classifyFailure(string $driverCode, string $sqlState): TX_FAILURE { return TX_FAILURE::STATEMENT; }
     private function exec(string $sql): mixed
     {
         if (str_contains($sql, SENTINEL)) {
@@ -70,11 +71,11 @@ final class LeakyFakeDb implements DatabaseInterface, TransactionAwareInterface
     public function affectedRows(): int|string { return 1; }
     public function insert_id(): int|string { return 1; }
     public function real_escape_string(string $param): string { return str_replace("'", "\\'", $param); }
-    public function error(): string|array { return $this->lastError; }
     protected function realBegin(): void {}
     protected function realCommit(): bool { return true; }
     protected function realRollback(): void {}
-    public function lastErrorCodes(): array { return $this->lastError === '' ? ['', ''] : ['1062', '23000']; }
+    protected function driverErrorCodes(): array { return $this->lastError === '' ? ['', ''] : ['1062', '23000']; }
+    protected function driverErrorMessage(): string { return $this->lastError; }
     public function close(): bool { return true; }
     public function freeresult(mixed $result = null): void {}
     public function getDriver(): string { return 'mysql'; }

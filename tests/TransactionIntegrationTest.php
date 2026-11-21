@@ -300,6 +300,36 @@ foreach ($targets as $driver => $conf) {
         check('mysql multi_query: connection usable afterwards', $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'after-mq'], [], true)['success'], 1);
         $reset();
 
+        // --- lock wait timeout (1205) in a LEGACY transaction: uncertain, no BEGIN (Codex P1/P2) ---
+        $u->dataBase->query('DROP TABLE IF EXISTS it_lock');
+        $u->dataBase->query('CREATE TABLE it_lock (id INT PRIMARY KEY) ENGINE=InnoDB');
+        $rot = (int)$u->dataBase->fetchassoc($u->dataBase->query('SELECT @@innodb_rollback_on_timeout AS v'))['v'];
+        echo "     (innodb_rollback_on_timeout = $rot)\n";
+        $u->dataBase->query('SET SESSION lock_wait_timeout = 1');
+        $u->dataBase->query('SET SESSION innodb_lock_wait_timeout = 1');
+        foreach (['report on' => MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT, 'report off' => MYSQLI_REPORT_OFF] as $label => $mode) {
+            $b = mysqli_connect($host, $user, $pass, $name, (int)$port);
+            mysqli_query($b, 'LOCK TABLES it_lock WRITE');        // metadata lock: A's statement times out, A's transaction stays open
+            mysqli_report($mode);
+            $u->startTransaction();
+            $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'keep-legacy'], [], true);
+            $res = $u->upsert(UPSERT_MODE::INSERT, 'it_lock', ['id' => 1], [], true);
+            mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+            check("mysql MDL timeout ($label): legacy upsert unchanged (success 0)", $res['success'], 0);
+            check("mysql MDL timeout ($label): diagnostics kept", [$res['error'] !== '', $u->dataBase->lastErrorCodes()[0]], [true, '1205']);
+            $e = caught(fn() => $u->transaction(function (Utils $u) {
+                $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'managed'], [], true);
+                throw new RuntimeException('fail');
+            }));
+            check("mysql MDL timeout ($label): transaction() refuses (no BEGIN)", $e instanceof DbQueryException ? $e->getOperation() : ($e ? get_class($e) : 'ran'), 'BEGIN');
+            $u->rollbackTransaction();
+            mysqli_query($b, 'UNLOCK TABLES');
+            mysqli_close($b);
+            check("mysql MDL timeout ($label): legacy rollback undid the earlier write (no implicit commit)", rowCount($u), 0);
+        }
+        $u->dataBase->query('DROP TABLE it_lock');
+        $reset();
+
         // --- commit failing on a dead connection: never reported as success (Codex P2) ---
         foreach (['report on' => MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT, 'report off' => MYSQLI_REPORT_OFF] as $label => $mode) {
             mysqli_report($mode);

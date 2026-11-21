@@ -3,6 +3,7 @@
 namespace ottimis\phplibs\Traits;
 
 use ottimis\phplibs\DbQueryException;
+use ottimis\phplibs\schemas\TX_FAILURE;
 use Throwable;
 
 /**
@@ -18,16 +19,25 @@ use Throwable;
  * che facevano prima (anche un BEGIN annidato legacy resta un BEGIN). Lo
  * stato "condannata" nasce solo da una transaction().
  *
- * Lo stato segue quello che è successo davvero nel database: ogni statement
- * passa da runStatement(), che su errore chiede al driver se il server ha
- * chiuso la transazione (deadlock, connessione persa, ...). Se sì, una
- * transazione legacy risulta chiusa (una transaction() successiva fa il suo
- * BEGIN invece di unirsi a una transazione che non esiste più e lavorare in
- * autocommit); una gestita resta condannata fino al rollback.
+ * Lo stato segue quello che è successo davvero nel database, distinguendo
+ * il certo dall'incerto. Ogni statement passa da runStatement(), che su
+ * errore registra SUBITO la diagnostica (codice, SQLSTATE, messaggio: prima
+ * di qualsiasi altra operazione, che la cancellerebbe) e la classifica dai
+ * soli codici (TX_FAILURE):
+ *  - STATEMENT: la transazione è ancora aperta;
+ *  - TRANSACTION_ENDED (deadlock, connessione persa): una transazione legacy
+ *    risulta chiusa, una transaction() successiva fa il suo BEGIN;
+ *  - UNCERTAIN (es. MySQL 1205): può essere aperta o chiusa. Né un BEGIN
+ *    (committerebbe le scritture precedenti se è aperta) né unirsi (si
+ *    lavorerebbe in autocommit se è chiusa) sono sicuri: transaction() si
+ *    rifiuta finché il codice che l'ha aperta non la chiude con
+ *    commitTransaction()/rollbackTransaction().
+ * In una transazione gestita ogni errore la condanna e il rollback finale è
+ * corretto in tutti e tre i casi.
  *
- * Chi usa il trait fornisce le tre operazioni reali, la classificazione degli
- * errori (serverEndedTransaction()) e fa passare OGNI statement da
- * runStatement().
+ * Chi usa il trait fornisce le tre operazioni reali, la lettura della
+ * diagnostica del driver, la classificazione (classifyFailure()) e fa passare
+ * OGNI statement da runStatement().
  */
 trait TransactionState
 {
@@ -35,6 +45,10 @@ trait TransactionState
     private int $txManagedDepth = 0;
     private bool $txDoomed = false;
     private string $txDoomReason = '';
+    /** Transazione legacy forse chiusa dal server: codice dell'errore che l'ha resa incerta. */
+    private ?string $txUncertainAfter = null;
+    /** Diagnostica dell'ultimo statement fallito, catturata al momento dell'errore. */
+    private ?array $lastFailure = null;
 
     /** BEGIN reale. */
     abstract protected function realBegin(): void;
@@ -45,14 +59,37 @@ trait TransactionState
     /** ROLLBACK reale. */
     abstract protected function realRollback(): void;
 
-    /** Codice driver e SQLSTATE dell'ultima operazione. */
-    abstract public function lastErrorCodes(): array;
+    /** [codice driver, SQLSTATE] correnti del driver ('' se nessun errore). */
+    abstract protected function driverErrorCodes(): array;
+
+    /** Messaggio d'errore corrente del driver ('' se nessun errore). */
+    abstract protected function driverErrorMessage(): string;
+
+    /** Effetto dell'errore sulla transazione aperta, dai soli codici, senza interrogare il server. */
+    abstract protected function classifyFailure(string $driverCode, string $sqlState): TX_FAILURE;
 
     /**
-     * Il server ha chiuso la transazione in corso con questo errore? (es.
-     * deadlock, connessione persa). Deciso solo da codice e SQLSTATE.
+     * Messaggio d'errore dell'ultimo statement fallito, catturato al momento
+     * dell'errore (nessuna operazione successiva della libreria lo altera);
+     * fuori dagli statement quello corrente del driver.
      */
-    abstract protected function serverEndedTransaction(string $driverCode, string $sqlState): bool;
+    public function error(): string
+    {
+        return $this->lastFailure['message'] ?? $this->driverErrorMessage();
+    }
+
+    /**
+     * [codice driver, SQLSTATE] dell'ultimo statement fallito, catturati al
+     * momento dell'errore; fuori dagli statement quelli correnti del driver.
+     *
+     * @return array{0: string, 1: string}
+     */
+    public function lastErrorCodes(): array
+    {
+        return $this->lastFailure !== null
+            ? [$this->lastFailure['code'], $this->lastFailure['state']]
+            : $this->driverErrorCodes();
+    }
 
     /**
      * Unico percorso di esecuzione degli statement: rifiuta le query su una
@@ -66,10 +103,13 @@ trait TransactionState
     protected function runStatement(string $sql, callable $exec): mixed
     {
         $this->guardQuery($sql);
+        $this->lastFailure = null;
         try {
             $result = $exec();
         } catch (\mysqli_sql_exception|\PDOException $e) {
+            // Diagnostica catturata prima di qualsiasi altra operazione
             [$code, $state] = DbQueryException::codesOf($e);
+            $this->lastFailure = ['code' => $code, 'state' => $state, 'message' => $e->getMessage()];
             $this->statementFailed($code, $state);
             if ($this->txManagedDepth > 0) {
                 throw DbQueryException::fromCodes($code, $state, sql: $sql);
@@ -77,7 +117,8 @@ trait TransactionState
             throw $e;
         }
         if ($result === false) {
-            [$code, $state] = $this->lastErrorCodes();
+            [$code, $state] = $this->driverErrorCodes();
+            $this->lastFailure = ['code' => $code, 'state' => $state, 'message' => $this->driverErrorMessage()];
             $this->statementFailed($code, $state);
             if ($this->txManagedDepth > 0) {
                 throw DbQueryException::fromCodes($code, $state, sql: $sql);
@@ -88,18 +129,25 @@ trait TransactionState
 
     private function statementFailed(string $code, string $state): void
     {
-        $ended = $this->txOpen && $this->serverEndedTransaction($code, $state);
-        if ($this->txManagedDepth > 0) {
-            $this->markRollbackOnly($ended ? 'the server rolled back the transaction' : 'a query failed');
+        if (!$this->txOpen) {
             return;
         }
-        if ($ended) {
-            // Legacy: il server non ha più una transazione aperta. Il codice
-            // esistente continua come prima (le sue scritture vanno in
-            // autocommit, come sempre dopo un deadlock); la libreria smette di
-            // considerarla aperta, così una transaction() successiva apre la sua.
-            $this->resetTransactionState();
+        $effect = $this->classifyFailure($code, $state);
+        if ($this->txManagedDepth > 0) {
+            $this->markRollbackOnly(match ($effect) {
+                TX_FAILURE::TRANSACTION_ENDED => 'the server rolled back the transaction',
+                TX_FAILURE::UNCERTAIN => 'the transaction may have been rolled back by the server',
+                TX_FAILURE::STATEMENT => 'a query failed',
+            });
+            return;
         }
+        // Legacy: il codice esistente continua esattamente come prima; cambia
+        // solo ciò che la libreria sa della transazione.
+        match ($effect) {
+            TX_FAILURE::TRANSACTION_ENDED => $this->resetTransactionState(),
+            TX_FAILURE::UNCERTAIN => $this->txUncertainAfter = $code !== '' ? $code : ($state !== '' ? $state : 'unknown error'),
+            TX_FAILURE::STATEMENT => null,
+        };
     }
 
     public function startTransaction(): void
@@ -112,8 +160,12 @@ trait TransactionState
             // Un BEGIN su MySQL committerebbe la transazione condannata
             throw $this->abortedException('BEGIN');
         }
+        $this->lastFailure = null;
+        // Legacy: il BEGIN annidato resta quello di sempre; dopo, sul server
+        // c'è certamente una transazione aperta
         $this->realBegin();
         $this->txOpen = true;
+        $this->txUncertainAfter = null;
     }
 
     public function commitTransaction(): void
@@ -126,6 +178,7 @@ trait TransactionState
             $this->rollbackQuietly();
             throw $e;
         }
+        $this->lastFailure = null;   // da qui error() torna a riflettere il driver, come prima
         try {
             // Legacy: come prima, il false di un commit fallito non è un'eccezione
             $this->realCommit();
@@ -140,6 +193,7 @@ trait TransactionState
             $this->markRollbackOnly('rollbackTransaction() called inside transaction()');
             return;
         }
+        $this->lastFailure = null;
         try {
             $this->realRollback();
         } finally {
@@ -152,6 +206,15 @@ trait TransactionState
         if ($this->txDoomed) {
             throw $this->abortedException('BEGIN');
         }
+        if ($this->txOpen && $this->txUncertainAfter !== null) {
+            // Né BEGIN (commit implicito se è ancora aperta) né join (autocommit se è chiusa)
+            throw new DbQueryException(
+                'BEGIN',
+                detail: 'the previous transaction may still be open after error ' . $this->txUncertainAfter
+                    . ': end it with commitTransaction() or rollbackTransaction() before transaction()'
+            );
+        }
+        $this->lastFailure = null;
         if ($this->txOpen) {
             $this->txManagedDepth++;
             return false;
@@ -183,6 +246,7 @@ trait TransactionState
             throw $e;
         }
 
+        $this->lastFailure = null;
         try {
             $ok = $this->realCommit();
         } catch (Throwable $e) {
@@ -190,7 +254,7 @@ trait TransactionState
             throw DbQueryException::fromThrowable($e, 'COMMIT');
         }
         if (!$ok) {
-            [$code, $state] = $this->lastErrorCodes();
+            [$code, $state] = $this->driverErrorCodes();
             $e = DbQueryException::fromCodes($code, $state, 'COMMIT');
             $this->rollbackQuietly();
             throw $e;
@@ -250,6 +314,7 @@ trait TransactionState
 
     private function resetTransactionState(): void
     {
+        $this->txUncertainAfter = null;
         $this->txOpen = false;
         $this->txManagedDepth = 0;
         $this->txDoomed = false;

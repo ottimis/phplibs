@@ -22,6 +22,7 @@ use ottimis\phplibs\DbQueryException;
 use ottimis\phplibs\Interfaces\DatabaseInterface;
 use ottimis\phplibs\Interfaces\TransactionAwareInterface;
 use ottimis\phplibs\Traits\TransactionState;
+use ottimis\phplibs\schemas\TX_FAILURE;
 use ottimis\phplibs\Logger;
 use ottimis\phplibs\schemas\UPSERT_MODE;
 use ottimis\phplibs\Utils;
@@ -56,7 +57,9 @@ final class TxFakeDb implements DatabaseInterface, TransactionAwareInterface
         return $this->runStatement($sql, function () use ($sql) {
             $this->queries++;
             $error = null;
-            if (str_contains($sql, 'DEADLOCK')) {
+            if (str_contains($sql, 'LOCKTIMEOUT')) {
+                $error = ['Lock wait timeout exceeded; try restarting transaction', 1205, 'HY000'];
+            } elseif (str_contains($sql, 'DEADLOCK')) {
                 $this->pending = [];
                 $this->inTx = false;               // server-side rollback
                 $error = ['Deadlock found when trying to get lock; try restarting transaction', 1213, '40001'];
@@ -80,10 +83,16 @@ final class TxFakeDb implements DatabaseInterface, TransactionAwareInterface
             return true;
         });
     }
-    protected function serverEndedTransaction(string $driverCode, string $sqlState): bool
+    protected function classifyFailure(string $driverCode, string $sqlState): TX_FAILURE
     {
-        return $driverCode === '1213';
+        return match ($driverCode) {
+            '1213' => TX_FAILURE::TRANSACTION_ENDED,
+            '1205' => TX_FAILURE::UNCERTAIN,
+            default => TX_FAILURE::STATEMENT,
+        };
     }
+    /** Simulates a later driver operation overwriting the driver's error state. */
+    public function clobberDriverError(): void { $this->lastError = $this->lastErrno = $this->lastState = ''; }
     protected function realBegin(): void
     {
         $this->begins++;
@@ -112,7 +121,8 @@ final class TxFakeDb implements DatabaseInterface, TransactionAwareInterface
         $this->pending = [];
         $this->inTx = false;
     }
-    public function lastErrorCodes(): array { return [$this->lastErrno, $this->lastState]; }
+    protected function driverErrorCodes(): array { return [$this->lastErrno, $this->lastState]; }
+    protected function driverErrorMessage(): string { return $this->lastError; }
     public function fetchassoc(mixed $result = null): array|false|null { return null; }
     public function fetcharray(mixed $result = null): false|array|null { return null; }
     public function fetchobject(mixed $result = null): object|false|null { return null; }
@@ -120,7 +130,6 @@ final class TxFakeDb implements DatabaseInterface, TransactionAwareInterface
     public function affectedRows(): int|string { return 1; }
     public function insert_id(): int|string { return 1; }
     public function real_escape_string(string $param): string { return str_replace("'", "\\'", $param); }
-    public function error(): string|array { return $this->lastError; }
     public function close(): bool { return true; }
     public function freeresult(mixed $result = null): void {}
     public function getDriver(): string { return 'mysql'; }
@@ -350,6 +359,44 @@ check('legacy deadlock: its write was rolled back, not autocommitted', in_array(
 $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'L1']);
 $u->commitTransaction();
 check('legacy deadlock: legacy code goes on as before (autocommit)', count($db->committed), 1);
+
+// --- 8c-ter. uncertain failure (1205) in a LEGACY transaction (Codex P1) ---
+$db = new TxFakeDb();
+$u = txUtils($ref, $db);
+$u->startTransaction();
+$u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'L0']);
+$res = $u->upsert(UPSERT_MODE::UPDATE, 'items', ['code' => 'LOCKTIMEOUT'], ['id' => 1]);
+check('legacy 1205: legacy behaviour unchanged (success 0)', $res['success'], 0);
+check('legacy 1205: still considered open (not known to be closed)', $db->inTransaction(), true);
+$e = caught(fn() => $u->transaction(fn(Utils $u) => $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'M1'])));
+check('legacy 1205: transaction() refuses instead of BEGIN or join', [$e instanceof DbQueryException ? $e->getOperation() : null, str_contains((string)$e?->getMessage(), 'may still be open after error 1205')], ['BEGIN', true]);
+check('legacy 1205: no BEGIN issued, nothing written by transaction()', [$db->begins, $db->committed, count($db->pending)], [1, [], 1]);
+$u->rollbackTransaction();
+check('legacy 1205: after an explicit rollback transaction() works again', $u->transaction(fn(Utils $u) => $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'M2'])['success']), 1);
+
+$db = new TxFakeDb();
+$u = txUtils($ref, $db);
+$e = caught(fn() => $u->transaction(function (Utils $u) {
+    $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'A1']);
+    try {
+        $u->upsert(UPSERT_MODE::UPDATE, 'items', ['code' => 'LOCKTIMEOUT'], ['id' => 1]);
+    } catch (DbQueryException) {
+    }
+    return 'ok';
+}));
+check('managed 1205: doomed, rolled back', [$e instanceof DbQueryException, $db->committed, $db->rollbacks], [true, [], 1]);
+
+// --- 8c-quater. diagnostics captured at failure time (Codex P2) ---
+$db = new TxFakeDb();
+$db->returnFalse = true;
+$u = txUtils($ref, $db);
+$u->startTransaction();
+$res = $u->upsert(UPSERT_MODE::UPDATE, 'items', ['code' => 'LOCKTIMEOUT'], ['id' => 1]);
+check('report off: upsert error is the driver message', $res['error'], 'Lock wait timeout exceeded; try restarting transaction');
+$db->clobberDriverError();
+check('diagnostics survive later driver operations', [$db->error(), $db->lastErrorCodes()], ['Lock wait timeout exceeded; try restarting transaction', ['1205', 'HY000']]);
+$u->rollbackTransaction();
+check('after rollback error() reflects the driver again', $db->error(), '');
 
 // --- 8d. transaction() inside a LEGACY transaction joins it ---
 $db = new TxFakeDb();

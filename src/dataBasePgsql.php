@@ -4,6 +4,7 @@ namespace ottimis\phplibs;
 
 use ottimis\phplibs\Interfaces\DatabaseInterface;
 use ottimis\phplibs\Interfaces\TransactionAwareInterface;
+use ottimis\phplibs\schemas\TX_FAILURE;
 use ottimis\phplibs\Traits\SessionTimezone;
 use ottimis\phplibs\Traits\TransactionState;
 use PDO;
@@ -180,7 +181,12 @@ class dataBasePgsql implements DatabaseInterface, TransactionAwareInterface
         return substr($quoted, 1, -1);
     }
 
-    public function error(): string|array
+    /*
+     * error() e lastErrorCodes() vengono da Traits\TransactionState: restituiscono
+     * la diagnostica dell'ultimo statement fallito catturata al momento
+     * dell'errore, altrimenti quella corrente del driver (sotto).
+     */
+    protected function driverErrorMessage(): string
     {
         $info = $this->conn->errorInfo();
         if ($info[0] === '00000' || $info[0] === null) {
@@ -189,12 +195,8 @@ class dataBasePgsql implements DatabaseInterface, TransactionAwareInterface
         return $info[2] ?? '';
     }
 
-    /**
-     * Codice d'errore del driver e SQLSTATE dell'ultima operazione ('' se nessun errore).
-     *
-     * @return array{0: string, 1: string}
-     */
-    public function lastErrorCodes(): array
+    /** @return array{0: string, 1: string} */
+    protected function driverErrorCodes(): array
     {
         $info = $this->conn->errorInfo();
         if (($info[0] ?? '00000') === '00000' || $info[0] === null) {
@@ -227,11 +229,13 @@ class dataBasePgsql implements DatabaseInterface, TransactionAwareInterface
     /**
      * Su PostgreSQL un errore lascia la transazione aperta ma abortita (le
      * query successive falliscono con 25P02, mai in autocommit): la chiude
-     * davvero solo la perdita della connessione o lo spegnimento del server.
+     * certamente solo la perdita della connessione o lo spegnimento del server.
      */
-    protected function serverEndedTransaction(string $driverCode, string $sqlState): bool
+    protected function classifyFailure(string $driverCode, string $sqlState): TX_FAILURE
     {
-        return str_starts_with($sqlState, '08') || in_array($sqlState, ['57P01', '57P02', '57P03'], true);
+        return str_starts_with($sqlState, '08') || in_array($sqlState, ['57P01', '57P02', '57P03'], true)
+            ? TX_FAILURE::TRANSACTION_ENDED
+            : TX_FAILURE::STATEMENT;
     }
 
     public function close(): bool

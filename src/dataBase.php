@@ -6,6 +6,7 @@ use mysqli;
 use mysqli_result;
 use ottimis\phplibs\Interfaces\DatabaseInterface;
 use ottimis\phplibs\Interfaces\TransactionAwareInterface;
+use ottimis\phplibs\schemas\TX_FAILURE;
 use ottimis\phplibs\Traits\SessionTimezone;
 use ottimis\phplibs\Traits\TransactionState;
 use RuntimeException;
@@ -122,14 +123,21 @@ class dataBase implements DatabaseInterface, TransactionAwareInterface
         return (mysqli_close($this->conn));
     }
 
-    /**
-     * String description of the last error and return mysqli_error() result
-     *
-     * @return string
+    /*
+     * error() e lastErrorCodes() vengono da Traits\TransactionState: restituiscono
+     * la diagnostica dell'ultimo statement fallito catturata al momento
+     * dell'errore, altrimenti quella corrente del driver (sotto).
      */
-    public function error(): string
+    protected function driverErrorMessage(): string
     {
-        return (mysqli_error($this->conn));
+        return mysqli_error($this->conn);
+    }
+
+    /** @return array{0: string, 1: string} */
+    protected function driverErrorCodes(): array
+    {
+        $errno = mysqli_errno($this->conn);
+        return $errno ? [(string)$errno, (string)mysqli_sqlstate($this->conn)] : ['', ''];
     }
 
     /*
@@ -154,40 +162,26 @@ class dataBase implements DatabaseInterface, TransactionAwareInterface
     }
 
     /**
-     * Errori con cui MySQL/MariaDB ha già annullato l'intera transazione:
-     * deadlock (SQLSTATE 40001, errno 1213), connessione persa o chiusa dal
-     * server, lock wait timeout (1205) solo se innodb_rollback_on_timeout è ON
-     * (di default annulla solo lo statement).
+     * Effetto di un errore sulla transazione, dai soli codici (nessuna query:
+     * cancellerebbe la diagnostica dello statement fallito).
+     *  - deadlock (1213, SQLSTATE 40001): InnoDB annulla sempre l'intera transazione;
+     *  - connessione persa/chiusa (classe 08, 2006, 2013, 2055, 4031, 1927): la
+     *    sessione e la sua transazione non esistono più;
+     *  - lock wait timeout (1205): annulla tutto solo con innodb_rollback_on_timeout
+     *    e solo per i lock di riga (un timeout sui metadata lock lascia la
+     *    transazione aperta) → incerto;
+     *  - tutto il resto: annullato solo lo statement.
      */
-    protected function serverEndedTransaction(string $driverCode, string $sqlState): bool
+    protected function classifyFailure(string $driverCode, string $sqlState): TX_FAILURE
     {
-        if (str_starts_with($sqlState, '40') || str_starts_with($sqlState, '08')) {
-            return true;
-        }
-        if (in_array($driverCode, ['1213', '1927', '2006', '2013', '2055', '4031'], true)) {
-            return true;
+        if ($driverCode === '1213' || $sqlState === '40001' || str_starts_with($sqlState, '08')
+            || in_array($driverCode, ['1927', '2006', '2013', '2055', '4031'], true)) {
+            return TX_FAILURE::TRANSACTION_ENDED;
         }
         if ($driverCode === '1205') {
-            return $this->rollbackOnTimeout();
+            return TX_FAILURE::UNCERTAIN;
         }
-        return false;
-    }
-
-    private ?bool $rollbackOnTimeout = null;
-
-    private function rollbackOnTimeout(): bool
-    {
-        if ($this->rollbackOnTimeout === null) {
-            try {
-                $r = mysqli_query($this->conn, 'SELECT @@innodb_rollback_on_timeout AS v');
-                $row = $r instanceof mysqli_result ? mysqli_fetch_assoc($r) : null;
-                // Non determinabile (connessione in errore): la transazione non è affidabile
-                $this->rollbackOnTimeout = $row === null ? true : (bool)(int)$row['v'];
-            } catch (\Throwable) {
-                return true;
-            }
-        }
-        return $this->rollbackOnTimeout;
+        return TX_FAILURE::STATEMENT;
     }
 
     /**
@@ -207,17 +201,6 @@ class dataBase implements DatabaseInterface, TransactionAwareInterface
             $this->result = false;
             throw $e;
         }
-    }
-
-    /**
-     * Codice d'errore e SQLSTATE dell'ultima operazione ('' se nessun errore).
-     *
-     * @return array{0: string, 1: string}
-     */
-    public function lastErrorCodes(): array
-    {
-        $errno = mysqli_errno($this->conn);
-        return $errno ? [(string)$errno, (string)mysqli_sqlstate($this->conn)] : ['', ''];
     }
 
     /**
