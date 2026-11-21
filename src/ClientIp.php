@@ -36,6 +36,9 @@ final class ClientIp
         'fe80::/10',
     ];
 
+    /** Primi 12 byte di un indirizzo IPv4-mapped (::ffff:0:0/96). */
+    private const string MAPPED_PREFIX = "\0\0\0\0\0\0\0\0\0\0\xff\xff";
+
     /** Massimo numero di voci di X-Forwarded-For esaminate (header gonfiati). */
     private const int MAX_HOPS = 32;
 
@@ -120,7 +123,7 @@ final class ClientIp
             return null;
         }
         $bin = inet_pton($value);
-        if (strlen($bin) === 16 && str_starts_with($bin, str_repeat("\0", 10) . "\xff\xff")) {
+        if (strlen($bin) === 16 && str_starts_with($bin, self::MAPPED_PREFIX)) {
             return inet_ntop(substr($bin, 12));
         }
         return inet_ntop($bin);
@@ -151,15 +154,22 @@ final class ClientIp
         return $ranges;
     }
 
-    /** @return array{0: string, 1: int}|null */
+    /**
+     * Rete e prefisso, letti nella famiglia in cui sono scritti. Gli indirizzi
+     * confrontati arrivano normalizzati (IPv4-mapped → IPv4), quindi una rete
+     * IPv4-mapped (::ffff:a.b.c.d/n con n >= 96) viene convertita in IPv4
+     * spostando insieme indirizzo E prefisso: ::ffff:10.0.1.10 → 10.0.1.10/32.
+     *
+     * @return array{0: string, 1: int}|null
+     */
     private static function parseCidr(string $cidr): ?array
     {
         if ($cidr === '') {
             return null;
         }
         [$ip, $bits] = array_pad(explode('/', $cidr, 2), 2, null);
-        $ip = self::normalize($ip);
-        if ($ip === null) {
+        $ip = trim((string)$ip);
+        if (filter_var($ip, FILTER_VALIDATE_IP) === false) {
             return null;
         }
         $bin = inet_pton($ip);
@@ -170,9 +180,9 @@ final class ClientIp
             return null;
         }
         $bits = (int)$bits;
-        // Un CIDR IPv4-mapped (::ffff:10.0.0.0/104) arriva qui già come IPv4
-        if ($max === 32 && str_contains($cidr, ':')) {
-            $bits = max(0, $bits - 96);
+
+        if ($max === 128 && $bits >= 96 && str_starts_with($bin, self::MAPPED_PREFIX)) {
+            return [substr($bin, 12), $bits - 96];
         }
 
         return [$bin, $bits];

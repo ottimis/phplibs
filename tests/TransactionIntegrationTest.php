@@ -18,7 +18,8 @@ putenv('LOG_DRIVER=local');
 putenv('ENV=production');
 putenv('NO_NOTIFY=1');
 putenv('DB_STRICT_WRITES');
-ini_set('error_log', '/dev/null');
+$logFile = tempnam(sys_get_temp_dir(), 'ogit');
+ini_set('error_log', $logFile);
 require __DIR__ . '/../vendor/autoload.php';
 
 use ottimis\phplibs\DbQueryException;
@@ -124,7 +125,7 @@ foreach ($targets as $driver => $conf) {
         }
         $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'n3'], [], true);
     }));
-    check("$driver nested: outer throws COMMIT", $e instanceof DbQueryException ? $e->getOperation() : null, 'COMMIT');
+    check("$driver nested: next write refused (transaction aborted)", $e instanceof DbQueryException && str_contains($e->getMessage(), 'transaction aborted'), true);
     check("$driver nested: everything rolled back", rowCount($u), 0);
 
     // --- legacy service inside transaction(): no implicit commit ---
@@ -183,9 +184,100 @@ foreach ($targets as $driver => $conf) {
         mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
     }
 
+    // --- transaction() inside a legacy transaction: no implicit commit (Codex P1) ---
+    $reset();
+    $u->startTransaction();
+    $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'legacy-before'], [], true);
+    $e = caught(fn() => $u->transaction(function (Utils $u) {
+        $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'inner'], [], true);
+        throw new RuntimeException('inner');
+    }));
+    $u->rollbackTransaction();
+    check("$driver legacy outer: both rollbacks leave nothing", [$e instanceof RuntimeException, rowCount($u)], [true, 0]);
+    $u->startTransaction();
+    $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'legacy-before'], [], true);
+    $u->transaction(fn(Utils $u) => $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'inner'], [], true));
+    $other = Utils::createNew($conn);
+    check("$driver legacy outer: inner transaction() did not commit", rowCount($other), 0);
+    $u->commitTransaction();
+    check("$driver legacy outer: legacy commit commits both", rowCount($other), 2);
+    $other->dataBase->close();
+    $reset();
+
+    // --- FROM inside a literal never becomes the table (Codex P2) ---
+    $e = caught(fn() => $u->transaction(fn(Utils $u) => $u->dataBase->query($driver === 'pgsql'
+        ? "SELECT 'from SECRET_LITERAL_VALUE'::integer"
+        : "SELECT CAST('from SECRET_LITERAL_VALUE' AS SIGNED) FROM it_items WHERE nope = 1")));
+    check("$driver literal: no value in operation/table/message", $e instanceof DbQueryException && !str_contains($e->getMessage(), 'SECRET'), true);
+
+    if ($driver === 'mysql') {
+        // --- real deadlock: the server rolls back, later writes must not autocommit (Codex P1) ---
+        $u->upsertMany('it_items', [['code' => 'r1'], ['code' => 'r2']], true, ['code']);
+        $b = mysqli_connect($host, $user, $pass, $name, (int)$port);
+        mysqli_begin_transaction($b);
+        // B heavier than A, so InnoDB picks A as the victim
+        for ($i = 0; $i < 50; $i++) {
+            mysqli_query($b, "INSERT INTO it_items (code) VALUES ('b$i')");
+        }
+        mysqli_query($b, "UPDATE it_items SET email = 'b' WHERE code = 'r2'");
+        $e = caught(fn() => $u->transaction(function (Utils $u) use ($b) {
+            $u->upsert(UPSERT_MODE::UPDATE, 'it_items', ['email' => 'a'], ['code' => 'r1']);
+            mysqli_query($b, "UPDATE it_items SET email = 'b' WHERE code = 'r1'", MYSQLI_ASYNC);
+            usleep(300000);
+            try {
+                $u->upsert(UPSERT_MODE::UPDATE, 'it_items', ['email' => 'a'], ['code' => 'r2']);
+            } catch (DbQueryException $d) {
+                $GLOBALS['deadlockCode'] = $d->getDriverCode();
+            }
+            $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'after-deadlock'], [], true);
+            return 'ok';
+        }));
+        $links = $errors = $rejects = [$b];
+        mysqli_poll($links, $errors, $rejects, 5);
+        try { mysqli_reap_async_query($b); } catch (Throwable) {}
+        mysqli_rollback($b);
+        mysqli_close($b);
+        check('mysql deadlock: the victim was A (1213)', $GLOBALS['deadlockCode'] ?? null, '1213');
+        check('mysql deadlock: transaction() throws', $e instanceof DbQueryException, true);
+        $after = $u->select(['select' => ['COUNT(*) AS n'], 'from' => 'it_items', 'where' => [['field' => 'code', 'value' => 'after-deadlock']]]);
+        check('mysql deadlock: no write persisted in autocommit', (int)$after['data'][0]['n'], 0);
+        $reset();
+
+        // --- commit failing on a dead connection: never reported as success (Codex P2) ---
+        foreach (['report on' => MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT, 'report off' => MYSQLI_REPORT_OFF] as $label => $mode) {
+            mysqli_report($mode);
+            $victim = Utils::createNew($conn);
+            $killer = Utils::createNew($conn);
+            $id = $victim->dataBase->fetchassoc($victim->dataBase->query('SELECT CONNECTION_ID() AS id'))['id'];
+            $e = caught(fn() => $victim->transaction(function (Utils $v) use ($killer, $id) {
+                $v->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'killed'], [], true);
+                $killer->dataBase->query("KILL $id");
+                usleep(200000);
+                return 'returned';
+            }));
+            check("mysql dead connection at commit ($label): transaction() throws", $e instanceof DbQueryException ? $e->getOperation() : ($e ? get_class($e) : 'returned normally'), 'COMMIT');
+            check("mysql dead connection at commit ($label): nothing persisted", rowCount($killer), 0);
+            $killer->dataBase->close();
+        }
+        mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+    }
+
+    // --- values never reach the logs, real driver messages (Codex P1) ---
+    file_put_contents($logFile, '');
+    $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'dup-key'], [], true);
+    $multiline = "line1\n" . SENTINEL . "\nline3 \"quoted\" 'single'";
+    $e1 = caught(fn() => $u->transaction(fn(Utils $u) => $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'dup-key', 'email' => $multiline], [], true)));
+    $e2 = caught(fn() => $u->transaction(fn(Utils $u) => $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => $multiline . str_repeat('x', 60)], [], true)));
+    $u->upsert(UPSERT_MODE::INSERT, 'it_items', ['code' => 'dup-key', 'email' => $multiline], [], true);
+    $out = (string)file_get_contents($logFile) . ($e1?->getMessage() ?? '') . ($e2?->getMessage() ?? '');
+    check("$driver logs: sentinel absent from logs and exceptions (ENV=production)", str_contains($out, SENTINEL) || str_contains($out, 'line3'), false);
+    check("$driver logs: something was logged", str_contains($out, 'DBSQL') || str_contains($out, 'failed'), true);
+    $reset();
+
     $db->query('DROP TABLE it_items');
 }
 
+@unlink($logFile);
 if ($ran === 0) {
     echo "\nNo database configured: skipped.\n";
     exit(0);

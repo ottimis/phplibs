@@ -5,6 +5,7 @@ namespace ottimis\phplibs;
 use Exception;
 use JsonException;
 use ottimis\phplibs\Interfaces\DatabaseInterface;
+use ottimis\phplibs\Interfaces\TransactionAwareInterface;
 use ottimis\phplibs\schemas\UPSERT_MODE;
 use RuntimeException;
 use Throwable;
@@ -61,37 +62,24 @@ class Utils
         return new self($dbName, false);
     }
 
-    /**
-     * Fuori da transaction(): BEGIN come sempre. Dentro: si unisce alla
-     * transazione aperta (nessun BEGIN: su MySQL farebbe commit implicito).
+    /*
+     * I tre metodi storici delegano alla connessione, che tiene lo stato della
+     * transazione (Traits\TransactionState): fuori da transaction() fanno quello
+     * che hanno sempre fatto; dentro, startTransaction()/commitTransaction() si
+     * uniscono alla transazione gestita e rollbackTransaction() la condanna.
      */
     public function startTransaction(): void
     {
-        if (TransactionScope::isActive($this->dataBase)) {
-            return;
-        }
         $this->dataBase->startTransaction();
     }
 
-    /** Fuori da transaction(): COMMIT. Dentro: nulla, committa la transaction() più esterna. */
     public function commitTransaction(): void
     {
-        if (TransactionScope::isActive($this->dataBase)) {
-            return;
-        }
         $this->dataBase->commitTransaction();
     }
 
-    /**
-     * Fuori da transaction(): ROLLBACK. Dentro: marca la transazione, la
-     * transaction() più esterna farà rollback e lancerà DbQueryException.
-     */
     public function rollbackTransaction(): void
     {
-        if (TransactionScope::isActive($this->dataBase)) {
-            TransactionScope::markRollbackOnly($this->dataBase);
-            return;
-        }
         $this->dataBase->rollbackTransaction();
     }
 
@@ -99,74 +87,44 @@ class Utils
      * Esegue $fn in una transazione: commit e valore di $fn se va tutto bene,
      * rollback e rilancio su qualsiasi Throwable.
      *
-     * Dentro $fn ogni query fallita (upsert, upsertMany, select, query raw sulla
-     * stessa connessione) lancia DbQueryException e condanna la transazione:
-     * anche se $fn cattura l'eccezione e prosegue, alla fine si fa rollback e
-     * si lancia (su PostgreSQL la transazione è comunque abortita dal server).
+     * Dentro $fn ogni query fallita sulla connessione (upsert, upsertMany,
+     * select, query raw) lancia DbQueryException e condanna la transazione: da
+     * lì ogni altra query viene rifiutata e alla fine si fa rollback, anche se
+     * $fn cattura l'eccezione.
      *
-     * Annidata (anche da un'altra istanza Utils sulla stessa connessione) si
-     * unisce all'esterna, senza nuovo BEGIN. startTransaction()/
-     * commitTransaction() chiamati dentro non fanno nulla; rollbackTransaction()
-     * marca la transazione da annullare.
+     * Dentro un'altra transaction() o una transazione aperta con
+     * startTransaction() si unisce a quella, senza BEGIN; un'eccezione la
+     * condanna e la decisione finale spetta a chi l'ha aperta.
      *
      * @template T
      * @param callable(Utils): T $fn riceve questa istanza
      * @return T
-     * @throws DbQueryException se una query fallisce o la transazione va annullata
+     * @throws DbQueryException se una query fallisce o la transazione è stata condannata
+     * @throws \LogicException se la connessione non implementa TransactionAwareInterface
      */
     public function transaction(callable $fn): mixed
     {
         $db = $this->dataBase;
-
-        if (TransactionScope::isActive($db)) {
-            TransactionScope::enter($db);
-            try {
-                return $fn($this);
-            } catch (Throwable $e) {
-                TransactionScope::markRollbackOnly($db);
-                throw $e;
-            } finally {
-                TransactionScope::leave($db);
-            }
+        if (!$db instanceof TransactionAwareInterface) {
+            throw new \LogicException(get_class($db) . ' does not implement ' . TransactionAwareInterface::class . ': transaction() is not available');
         }
 
-        // BEGIN reale prima di attivare lo scope (dentro lo scope il driver lo salterebbe)
-        $db->startTransaction();
-        TransactionScope::open($db);
+        $opened = $db->beginManaged();
         try {
             $result = $fn($this);
         } catch (Throwable $e) {
-            TransactionScope::close($db);
-            $this->rollbackQuietly();
+            $db->endManaged($opened, $e);
             throw $e;
         }
 
-        $rollbackOnly = TransactionScope::isRollbackOnly($db);
-        TransactionScope::close($db);
-        if ($rollbackOnly) {
-            $this->rollbackQuietly();
-            $e = new DbQueryException('COMMIT', driverMessage: 'transaction rolled back: a query failed or rollbackTransaction() was called inside transaction()');
+        try {
+            $db->endManaged($opened);
+        } catch (DbQueryException $e) {
             $this->Log->error($e->getMessage(), "DBTRX");
             throw $e;
         }
 
-        try {
-            $db->commitTransaction();
-        } catch (Throwable $e) {
-            $this->rollbackQuietly();
-            throw $this->queryFailure($e, 'COMMIT', '', [], '', "DBTRX");
-        }
-
         return $result;
-    }
-
-    private function rollbackQuietly(): void
-    {
-        try {
-            $this->dataBase->rollbackTransaction();
-        } catch (Throwable $e) {
-            $this->Log->error(DbQueryException::fromThrowable($e, 'ROLLBACK')->getMessage(), "DBTRX");
-        }
     }
 
     /**
@@ -175,8 +133,21 @@ class Utils
      */
     private function throwsOnFailure(bool $write): bool
     {
-        return TransactionScope::isActive($this->dataBase)
+        return $this->isManaged()
             || ($write && Env::flag('DB_STRICT_WRITES'));
+    }
+
+    private function isManaged(): bool
+    {
+        return $this->dataBase instanceof TransactionAwareInterface && $this->dataBase->isManaged();
+    }
+
+    /** Condanna la transazione gestita dopo un errore rilevato da Utils (no-op fuori). */
+    private function doomManaged(): void
+    {
+        if ($this->isManaged()) {
+            $this->dataBase->markRollbackOnly('a query failed');
+        }
     }
 
     /**
@@ -205,10 +176,17 @@ class Utils
             'driverCode' => $e->getDriverCode(),
             'sqlState' => $e->getSqlState(),
         ] + $extra;
-        // Nel testo (non in $data): il driver local di Logger scrive solo il testo
+        // Solo in locale: messaggio originale del driver e query completa, nel
+        // testo (il driver local di Logger scrive solo il testo, non $data)
         $note = $e->getMessage();
-        if (Env::isLocal() && $sql !== '') {
-            $note .= ' Query: ' . $sql;
+        if (Env::isLocal()) {
+            $raw = $error instanceof Throwable ? $error->getMessage() : $error;
+            if ($raw !== '' && !$error instanceof DbQueryException) {
+                $note .= ' Driver: ' . $raw;
+            }
+            if ($sql !== '') {
+                $note .= ' Query: ' . $sql;
+            }
         }
         $this->Log->$level($note, $code, $data);
 
@@ -301,7 +279,7 @@ class Utils
         // Log senza valori; il valore di ritorno resta quello storico (sql ed error inclusi)
         $e = $this->queryFailure($failure, $mode === UPSERT_MODE::INSERT ? 'INSERT' : 'UPDATE', $table, array_keys($ar), $sql ?? '', "DBSQL");
         if ($this->throwsOnFailure(true)) {
-            TransactionScope::markRollbackOnly($db);
+            $this->doomManaged();
             throw $e;
         }
         $ret['success'] = 0;
@@ -362,7 +340,7 @@ class Utils
             $e = new DbQueryException('UPSERT_MANY', $table, driverMessage: $columns);
             $this->Log->error($e->getMessage(), "DBSQL");
             if ($this->throwsOnFailure(true)) {
-                TransactionScope::markRollbackOnly($this->dataBase);
+                $this->doomManaged();
                 throw $e;
             }
             return ['success' => 0, 'error' => $columns] + $ret;
@@ -390,7 +368,7 @@ class Utils
             if ($failure !== null) {
                 $e = $this->queryFailure($failure, 'UPSERT_MANY', $table, $columns, $sql, "DBSQL", extra: ['chunk' => $i]);
                 if ($this->throwsOnFailure(true)) {
-                    TransactionScope::markRollbackOnly($db);
+                    $this->doomManaged();
                     throw $e;
                 }
                 $error = $failure instanceof Throwable ? $failure->getMessage() : $failure;
@@ -1062,10 +1040,10 @@ class Utils
             $queryResult = $db->query($sql);
         } catch (Exception $e) {
             // Fuori da transaction() l'eccezione del driver risale come sempre
-            if (!TransactionScope::isActive($db)) {
+            if (!$this->isManaged()) {
                 throw $e;
             }
-            TransactionScope::markRollbackOnly($db);
+            $this->doomManaged();
             throw $this->queryFailure($e, $operation, self::tableOf($req['from'] ?? ''), [], $sql, "DBSLC2");
         }
         if ($queryResult) {
@@ -1127,7 +1105,7 @@ class Utils
         $dbError = (string)$db->error();
         $e = $this->queryFailure($dbError, $operation, self::tableOf($req['from'] ?? ''), [], $sql, "DBSLC2");
         if ($this->throwsOnFailure(false)) {
-            TransactionScope::markRollbackOnly($db);
+            $this->doomManaged();
             throw $e;
         }
         $db->freeresult();

@@ -180,10 +180,10 @@ $orderId = $utils->transaction(function (Utils $u) use ($order, $lines) {
 // any failed query inside → ROLLBACK + DbQueryException (operation, table, columns, driver code; never the values)
 ```
 
-- Inside `transaction()` every failed query throws `DbQueryException`: `upsert()`, `upsertMany()`, `select()`, raw `dataBase->query()` on the same connection. A failure **dooms** the transaction even if `$fn` catches it.
-- Nested `transaction()` calls (also from another `Utils` instance on the same connection) join the outer one. Legacy `startTransaction()`/`commitTransaction()` inside do nothing; `rollbackTransaction()` marks the transaction for rollback (the outer one then throws).
+- Inside `transaction()` every failed query throws `DbQueryException`: `upsert()`, `upsertMany()`, `select()`, raw `dataBase->query()` on the same connection. A failure **dooms** the transaction even if `$fn` catches it: every further query on the connection is refused until it ends, then it rolls back (after a MySQL deadlock the server has already rolled back, and later writes would otherwise autocommit).
+- `transaction()` inside another `transaction()` or inside a transaction opened with `startTransaction()` joins it; whoever opened it closes it. Legacy `startTransaction()`/`commitTransaction()` inside do nothing; `rollbackTransaction()` dooms the transaction. The state belongs to the connection (`TransactionAwareInterface`, implemented by `dataBase`/`dataBasePgsql`).
 - Outside `transaction()` nothing changes. `DB_STRICT_WRITES=true` makes `upsert()`/`upsertMany()` throw outside `transaction()` too (default off).
-- Error logs of `Utils` never contain values: operation, table, columns, driver code and the driver message with quoted values masked. The full query is logged only with `ENV=local`. `upsert()` still returns `sql` and `error`: do not send that array to the client.
+- Error logs of `Utils` never contain values: operation, table, columns, driver code and an allow-listed description of the driver error (fixed text + identifiers from known message formats, otherwise the SQLSTATE description). The full query is logged only with `ENV=local`. `upsert()` still returns `sql` and `error`: do not send that array to the client.
 
 ### Logger
 

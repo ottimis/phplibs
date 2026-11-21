@@ -3,14 +3,17 @@
 namespace ottimis\phplibs;
 
 use ottimis\phplibs\Interfaces\DatabaseInterface;
+use ottimis\phplibs\Interfaces\TransactionAwareInterface;
 use ottimis\phplibs\Traits\SessionTimezone;
+use ottimis\phplibs\Traits\TransactionState;
 use PDO;
 use PDOStatement;
 use RuntimeException;
 
-class dataBasePgsql implements DatabaseInterface
+class dataBasePgsql implements DatabaseInterface, TransactionAwareInterface
 {
     use SessionTimezone;
+    use TransactionState;
 
     private static array $instances = [];
     protected string $host = '';
@@ -63,21 +66,26 @@ class dataBasePgsql implements DatabaseInterface
         return new self($dbname);
     }
 
+    /**
+     * Dentro Utils::transaction() una query fallita lancia DbQueryException e
+     * condanna la transazione; con una transazione condannata ogni query viene
+     * rifiutata.
+     */
     public function query(string $sql): PDOStatement|bool
     {
         $this->lastInsertId = null;
-        if (TransactionScope::isActive($this)) {
-            // Dentro Utils::transaction(): DbQueryException senza valori nel messaggio.
+        $this->guardQuery($sql);
+        if ($this->isManaged()) {
             try {
                 $this->result = $this->conn->query($sql);
             } catch (\PDOException $e) {
                 $this->result = false;
-                TransactionScope::markRollbackOnly($this);
+                $this->markRollbackOnly('a query failed');
                 throw DbQueryException::fromThrowable($e, sql: $sql);
             }
             if ($this->result === false) {
                 [$code, $state] = $this->lastErrorCodes();
-                TransactionScope::markRollbackOnly($this);
+                $this->markRollbackOnly('a query failed');
                 throw DbQueryException::fromError($this->error(), $code, $state, sql: $sql);
             }
         } else {
@@ -207,32 +215,24 @@ class dataBasePgsql implements DatabaseInterface
         return [(string)($info[1] ?? ''), (string)$info[0]];
     }
 
-    public function startTransaction(): void
+    /*
+     * startTransaction() / commitTransaction() / rollbackTransaction() vengono
+     * da Traits\TransactionState: fuori da Utils::transaction() fanno quello che
+     * hanno sempre fatto; dentro, si uniscono alla transazione gestita.
+     */
+
+    protected function realBegin(): void
     {
-        // Dentro Utils::transaction() si unisce alla transazione aperta.
-        if (TransactionScope::isActive($this)) {
-            return;
-        }
         $this->conn->beginTransaction();
     }
 
-    public function commitTransaction(): void
+    protected function realCommit(): bool
     {
-        // Dentro Utils::transaction() il commit lo fa la transaction() più esterna.
-        if (TransactionScope::isActive($this)) {
-            return;
-        }
-        $this->conn->commit();
+        return $this->conn->commit();
     }
 
-    public function rollbackTransaction(): void
+    protected function realRollback(): void
     {
-        // Dentro Utils::transaction(): marca la transazione, la transaction()
-        // più esterna farà rollback e lancerà.
-        if (TransactionScope::isActive($this)) {
-            TransactionScope::markRollbackOnly($this);
-            return;
-        }
         $this->conn->rollBack();
     }
 

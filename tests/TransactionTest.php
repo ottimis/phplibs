@@ -20,32 +20,61 @@ require __DIR__ . '/../vendor/autoload.php';
 
 use ottimis\phplibs\DbQueryException;
 use ottimis\phplibs\Interfaces\DatabaseInterface;
+use ottimis\phplibs\Interfaces\TransactionAwareInterface;
+use ottimis\phplibs\Traits\TransactionState;
 use ottimis\phplibs\Logger;
 use ottimis\phplibs\schemas\UPSERT_MODE;
 use ottimis\phplibs\Utils;
 
-/** Fails every query containing FAIL; "fail mode" exception (default PHP 8.1+) or false. */
-final class TxFakeDb implements DatabaseInterface
+/**
+ * Fake MySQL connection using the same TransactionState trait as the real
+ * drivers. Simulates InnoDB: BEGIN inside an open transaction commits it
+ * implicitly; a DEADLOCK query rolls the whole transaction back server-side
+ * (later statements run in autocommit). Queries containing FAIL fail with a
+ * duplicate-key error (exception, or false with $returnFalse).
+ */
+final class TxFakeDb implements DatabaseInterface, TransactionAwareInterface
 {
+    use TransactionState;
+
     public array $committed = [];
     public array $pending = [];
     public bool $inTx = false;
     public int $begins = 0;
     public int $commits = 0;
     public int $rollbacks = 0;
+    public int $queries = 0;
     public bool $returnFalse = false;
+    public bool $commitFails = false;
     private string $lastError = '';
+    private string $lastErrno = '';
 
     public function query(string $sql): mixed
     {
-        if (str_contains($sql, 'FAIL')) {
-            $this->lastError = "Duplicate entry 'FAIL-value' for key 'items.code'";
+        $this->guardQuery($sql);
+        $this->queries++;
+        $error = null;
+        if (str_contains($sql, 'DEADLOCK')) {
+            $this->pending = [];
+            $this->inTx = false;               // server-side rollback
+            $error = ['Deadlock found when trying to get lock; try restarting transaction', 1213];
+        } elseif (str_contains($sql, 'FAIL')) {
+            $error = ["Duplicate entry 'FAIL-value' for key 'items.code'", 1062];
+        }
+        if ($error !== null) {
+            [$this->lastError, $errno] = $error;
+            $this->lastErrno = (string)$errno;
+            if ($this->isManaged()) {
+                $this->markRollbackOnly('a query failed');
+                throw DbQueryException::fromError($this->lastError, (string)$errno, '', sql: $sql);
+            }
             if ($this->returnFalse) {
                 return false;
             }
-            throw new mysqli_sql_exception($this->lastError, 1062);
+            throw new mysqli_sql_exception($this->lastError, $errno);
         }
         $this->lastError = '';
+        $this->lastErrno = '';
         if ($this->inTx) {
             $this->pending[] = $sql;
         } else {
@@ -53,6 +82,35 @@ final class TxFakeDb implements DatabaseInterface
         }
         return true;
     }
+    protected function realBegin(): void
+    {
+        $this->begins++;
+        if ($this->inTx) {                     // MySQL: implicit commit
+            $this->committed = array_merge($this->committed, $this->pending);
+            $this->pending = [];
+        }
+        $this->inTx = true;
+    }
+    protected function realCommit(): bool
+    {
+        $this->commits++;
+        if ($this->commitFails) {              // mysqli_commit() false with report off
+            $this->pending = [];
+            $this->inTx = false;
+            return false;
+        }
+        $this->committed = array_merge($this->committed, $this->pending);
+        $this->pending = [];
+        $this->inTx = false;
+        return true;
+    }
+    protected function realRollback(): void
+    {
+        $this->rollbacks++;
+        $this->pending = [];
+        $this->inTx = false;
+    }
+    public function lastErrorCodes(): array { return [$this->lastErrno, '']; }
     public function fetchassoc(mixed $result = null): array|false|null { return null; }
     public function fetcharray(mixed $result = null): false|array|null { return null; }
     public function fetchobject(mixed $result = null): object|false|null { return null; }
@@ -61,36 +119,33 @@ final class TxFakeDb implements DatabaseInterface
     public function insert_id(): int|string { return 1; }
     public function real_escape_string(string $param): string { return str_replace("'", "\\'", $param); }
     public function error(): string|array { return $this->lastError; }
-    public function startTransaction(): void
-    {
-        $this->begins++;
-        // MySQL: BEGIN con una transazione aperta fa commit implicito
-        if ($this->inTx) {
-            $this->committed = array_merge($this->committed, $this->pending);
-            $this->pending = [];
-        }
-        $this->inTx = true;
-    }
-    public function commitTransaction(): void
-    {
-        $this->commits++;
-        $this->committed = array_merge($this->committed, $this->pending);
-        $this->pending = [];
-        $this->inTx = false;
-    }
-    public function rollbackTransaction(): void
-    {
-        $this->rollbacks++;
-        $this->pending = [];
-        $this->inTx = false;
-    }
+    public function close(): bool { return true; }
+    public function freeresult(mixed $result = null): void {}
+    public function getDriver(): string { return 'mysql'; }
+}
+
+/** Adapter without TransactionAwareInterface: legacy methods only. */
+final class PlainFakeDb implements DatabaseInterface
+{
+    public function query(string $sql): mixed { return true; }
+    public function fetchassoc(mixed $result = null): array|false|null { return null; }
+    public function fetcharray(mixed $result = null): false|array|null { return null; }
+    public function fetchobject(mixed $result = null): object|false|null { return null; }
+    public function numrows(mixed $result = null): int|string { return 0; }
+    public function affectedRows(): int|string { return 1; }
+    public function insert_id(): int|string { return 1; }
+    public function real_escape_string(string $param): string { return $param; }
+    public function error(): string|array { return ''; }
+    public function startTransaction(): void {}
+    public function commitTransaction(): void {}
+    public function rollbackTransaction(): void {}
     public function close(): bool { return true; }
     public function freeresult(mixed $result = null): void {}
     public function getDriver(): string { return 'mysql'; }
 }
 
 $ref = new ReflectionClass(Utils::class);
-function txUtils(ReflectionClass $ref, TxFakeDb $db): Utils
+function txUtils(ReflectionClass $ref, DatabaseInterface $db): Utils
 {
     $utils = $ref->newInstanceWithoutConstructor();
     $ref->getProperty('dataBase')->setValue($utils, $db);
@@ -166,7 +221,7 @@ $e = caught(fn() => $u->transaction(function (Utils $u) {
     return 'outer';
 }));
 check('nested inner exception: outer throws', $e instanceof DbQueryException, true);
-check('nested inner exception: operation COMMIT', $e?->getOperation(), 'COMMIT');
+check('nested inner exception: next write refused (aborted)', [$e?->getOperation(), str_contains((string)$e?->getMessage(), 'transaction aborted')], ['INSERT', true]);
 check('nested inner exception: nothing committed', $db->committed, []);
 check('nested inner exception: 1 BEGIN / 0 COMMIT / 1 ROLLBACK', [$db->begins, $db->commits, $db->rollbacks], [1, 0, 1]);
 
@@ -244,6 +299,94 @@ $u = txUtils($ref, $db);
 $e = caught(fn() => $u->transaction(fn(Utils $u) => $u->select(['select' => ['*'], 'from' => 'items', 'where' => [['field' => 'code', 'value' => 'FAIL']]])));
 check('select in tx (false, report off): throws', $e instanceof DbQueryException, true);
 check('select in tx (false): rolled back', [$db->commits, $db->rollbacks], [0, 1]);
+
+// --- 8b. doomed transaction refuses every further query ---
+$db = new TxFakeDb();
+$u = txUtils($ref, $db);
+$e = caught(fn() => $u->transaction(function (Utils $u) {
+    $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'A1']);
+    try {
+        $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'FAIL']);
+    } catch (DbQueryException) {
+    }
+    $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'B1']);
+}));
+check('doomed: later write refused before reaching the server', [$e instanceof DbQueryException, $db->queries], [true, 2]);
+check('doomed: nothing committed', $db->committed, []);
+
+// --- 8c. deadlock: server already rolled back, later writes must not autocommit ---
+$db = new TxFakeDb();
+$u = txUtils($ref, $db);
+$e = caught(fn() => $u->transaction(function (Utils $u) {
+    $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'A1']);
+    try {
+        $u->upsert(UPSERT_MODE::UPDATE, 'items', ['code' => 'DEADLOCK'], ['id' => 1]);
+    } catch (DbQueryException) {
+        // retry-less "recovery" that used to autocommit
+    }
+    $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'after-deadlock']);
+    return 'ok';
+}));
+check('deadlock: transaction() throws', $e instanceof DbQueryException, true);
+check('deadlock: no write persisted in autocommit', $db->committed, []);
+check('deadlock: message describes the deadlock without values', DbQueryException::sanitize('Deadlock found when trying to get lock; try restarting transaction'), 'deadlock found, transaction rolled back by the server');
+
+// --- 8d. transaction() inside a LEGACY transaction joins it ---
+$db = new TxFakeDb();
+$u = txUtils($ref, $db);
+$u->startTransaction();
+$u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'L0']);
+$ret = $u->transaction(fn(Utils $u) => $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'M1'])['success']);
+check('legacy outer: inner transaction() did not BEGIN/COMMIT', [$ret, $db->begins, $db->commits, $db->committed], [1, 1, 0, []]);
+$u->commitTransaction();
+check('legacy outer: legacy commit commits both', [$db->commits, count($db->committed)], [1, 2]);
+
+$db = new TxFakeDb();
+$u = txUtils($ref, $db);
+$u->startTransaction();
+$u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'L0']);
+$e = caught(fn() => $u->transaction(function (Utils $u) {
+    $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'M1']);
+    throw new RuntimeException('inner');
+}));
+check('legacy outer, inner fails: exception propagates, nothing committed yet', [$e instanceof RuntimeException, $db->committed, $db->commits], [true, [], 0]);
+$res = $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'L1']);
+check('legacy outer, inner failed: later legacy write refused (success 0)', $res['success'], 0);
+$e = caught(fn() => $u->commitTransaction());
+check('legacy outer, inner failed: legacy commit throws and rolls back', [$e instanceof DbQueryException, $db->committed, $db->rollbacks, $db->inTransaction()], [true, [], 1, false]);
+$u->startTransaction();
+$u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'fresh']);
+$u->commitTransaction();
+check('legacy outer: connection usable afterwards', count($db->committed), 1);
+
+$db = new TxFakeDb();
+$u = txUtils($ref, $db);
+$u->startTransaction();
+$u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'L0']);
+caught(fn() => $u->transaction(fn() => throw new RuntimeException('inner')));
+$u->rollbackTransaction();
+check('legacy outer, inner failed: legacy rollback is the real rollback', [$db->rollbacks, $db->committed, $db->inTransaction()], [1, [], false]);
+
+// --- 8e. commit failure reported as false (mysqli_report off) ---
+$db = new TxFakeDb();
+$db->commitFails = true;
+$u = txUtils($ref, $db);
+$e = caught(fn() => $u->transaction(fn(Utils $u) => $u->upsert(UPSERT_MODE::INSERT, 'items', ['code' => 'A1'])));
+check('commit false: transaction() throws COMMIT', $e instanceof DbQueryException ? $e->getOperation() : null, 'COMMIT');
+check('commit false: state reset', $db->inTransaction(), false);
+
+// --- 8f. adapter without TransactionAwareInterface ---
+$u = txUtils($ref, new PlainFakeDb());
+$e = caught(fn() => $u->transaction(fn() => 1));
+check('plain adapter: transaction() refuses with LogicException', $e instanceof LogicException, true);
+
+// --- 8g. table never derived from where literals can be ---
+check('describe: FROM inside a literal is ignored', DbQueryException::describe("SELECT 'from SECRET_LITERAL_VALUE'::integer"), ['SELECT', '']);
+check('describe: INSERT table', DbQueryException::describe('INSERT IGNORE INTO `shop`.`items` (a) VALUES (1)'), ['INSERT', 'shop.items']);
+check('describe: UPDATE table', DbQueryException::describe("UPDATE items SET a = 'from x'"), ['UPDATE', 'items']);
+check('describe: DELETE table', DbQueryException::describe("DELETE FROM items WHERE a = 'x'"), ['DELETE', 'items']);
+check('describe: literal first word is not an operation', DbQueryException::describe("SECRET_VALUE FROM x"), ['QUERY', '']);
+check('describe: CTE', DbQueryException::describe('WITH x AS (SELECT 1) SELECT * FROM x'), ['SELECT', '']);
 
 // --- 9. outside transaction(), no flag: unchanged ---
 $db = new TxFakeDb();

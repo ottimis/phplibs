@@ -67,6 +67,15 @@ check('custom: IPv6 range', ClientIp::resolve(req('2001:db8:ffff:1::1', '203.0.1
 check('custom: /24 boundary', [ClientIp::isTrusted('10.0.1.255'), ClientIp::isTrusted('10.0.2.0')], [true, false]);
 putenv('TRUSTED_PROXIES=203.0.113.1, not-an-ip/99, 172.16.0.0/12');
 check('custom: single IP + invalid entry ignored', [ClientIp::isTrusted('203.0.113.1'), ClientIp::isTrusted('203.0.113.2'), ClientIp::isTrusted('172.31.255.255')], [true, false, true]);
+// IPv4-mapped proxy (Codex P1): address and prefix converted together
+putenv('TRUSTED_PROXIES=::ffff:10.0.1.10');
+check('mapped single IP: only that proxy trusted', [ClientIp::isTrusted('10.0.1.10'), ClientIp::isTrusted('203.0.113.9'), ClientIp::isTrusted('10.0.1.11')], [true, false, false]);
+check('mapped single IP: untrusted peer cannot impose a client', ClientIp::resolve(req('203.0.113.9', '2001:db8::66')), '203.0.113.9');
+check('mapped single IP: trusted proxy still works', ClientIp::resolve(req('10.0.1.10', '198.51.100.7, 203.0.113.9')), '203.0.113.9');
+putenv('TRUSTED_PROXIES=::ffff:10.0.0.0/104');
+check('mapped /104 = 10.0.0.0/8', [ClientIp::isTrusted('10.200.1.1'), ClientIp::isTrusted('11.0.0.1')], [true, false]);
+putenv('TRUSTED_PROXIES=::ffff:0:0/95');
+check('prefix shorter than mapped space stays IPv6 (IPv4 not trusted)', ClientIp::isTrusted('203.0.113.9'), false);
 putenv('TRUSTED_PROXIES=');
 check('empty TRUSTED_PROXIES: nothing trusted', ClientIp::resolve(req('10.0.1.10', '203.0.113.9')), '10.0.1.10');
 putenv('TRUSTED_PROXIES');

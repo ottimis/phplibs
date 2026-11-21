@@ -28,6 +28,8 @@ require __DIR__ . '/../vendor/autoload.php';
 
 use ottimis\phplibs\DbQueryException;
 use ottimis\phplibs\Interfaces\DatabaseInterface;
+use ottimis\phplibs\Interfaces\TransactionAwareInterface;
+use ottimis\phplibs\Traits\TransactionState;
 use ottimis\phplibs\Logger;
 use ottimis\phplibs\Redactor;
 use ottimis\phplibs\schemas\UPSERT_MODE;
@@ -36,13 +38,16 @@ use ottimis\phplibs\Utils;
 const SENTINEL = 'S3ntin3l-mario.rossi@example.com';
 const SENTINEL_HASH = '$2y$10$S3NT1N3LhashS3NT1N3Lhash';
 
-final class LeakyFakeDb implements DatabaseInterface
+final class LeakyFakeDb implements DatabaseInterface, TransactionAwareInterface
 {
+    use TransactionState;
+
     public bool $returnFalse = false;
     private string $lastError = '';
 
     public function query(string $sql): mixed
     {
+        $this->guardQuery($sql);
         if (str_contains($sql, SENTINEL)) {
             // As MySQL/PG do: the value ends up in the driver message
             $this->lastError = "Duplicate entry '" . SENTINEL . "' for key 'users.email_UNIQUE'";
@@ -62,9 +67,10 @@ final class LeakyFakeDb implements DatabaseInterface
     public function insert_id(): int|string { return 1; }
     public function real_escape_string(string $param): string { return str_replace("'", "\\'", $param); }
     public function error(): string|array { return $this->lastError; }
-    public function startTransaction(): void {}
-    public function commitTransaction(): void {}
-    public function rollbackTransaction(): void {}
+    protected function realBegin(): void {}
+    protected function realCommit(): bool { return true; }
+    protected function realRollback(): void {}
+    public function lastErrorCodes(): array { return $this->lastError === '' ? ['', ''] : ['1062', '23000']; }
     public function close(): bool { return true; }
     public function freeresult(mixed $result = null): void {}
     public function getDriver(): string { return 'mysql'; }
@@ -150,7 +156,7 @@ $dump = json_encode($spy->records, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICO
 check('logger received records', count($spy->records) >= 8, true);
 check('logger input (note + data) has no sentinel', leaks($dump), false);
 check('logger notes carry the error codes', in_array('DBSQL', array_column($spy->records, 1), true) && in_array('DBSLC2', array_column($spy->records, 1), true), true);
-check('logger keeps identifier from the driver message', str_contains($dump, "for key 'users.email_UNIQUE'"), true);
+check('logger keeps identifier from the driver message', str_contains($dump, "duplicate entry for key 'users.email_UNIQUE'"), true);
 $out = (string)file_get_contents($logFile);
 check('real Logger output (error_log) not empty', $out !== '', true);
 check('real Logger output (error_log) has no sentinel', leaks($out), false);
@@ -159,7 +165,7 @@ check('real Logger output (error_log) has no sentinel', leaks($out), false);
 putenv('ENV=local');
 $spy->records = [];
 $utils->upsert(UPSERT_MODE::INSERT, 'users', $row);
-check('ENV=local: full query in the log note', str_contains($spy->records[0][0] ?? '', 'Query: INSERT INTO users') && leaks($spy->records[0][0]), true);
+check('ENV=local: raw driver message and full query in the log note', str_contains($spy->records[0][0] ?? '', 'Driver: Duplicate entry') && str_contains($spy->records[0][0] ?? '', 'Query: INSERT INTO users') && leaks($spy->records[0][0]), true);
 putenv('ENV=production');
 
 // --- slimErrorHandler message for a raw driver exception ---
@@ -192,25 +198,43 @@ $plain->setExceptions([new \Sentry\ExceptionDataBag(new RuntimeException('x'), n
 $plain = Redactor::sentryEvent($plain);
 check('sentry: non-DB events keep redacted vars', $plain->getExceptions()[0]->getStacktrace()->getFrames()[0]->getVars(), ['name' => 'Mario', 'password' => '[REDACTED]']);
 
-// --- sanitize() on real driver messages ---
+// --- sanitize(): allow-list on real driver messages ---
+$S = SENTINEL;
 $cases = [
-    ["Duplicate entry 'mario@example.com' for key 'users.email_UNIQUE'", "Duplicate entry '?' for key 'users.email_UNIQUE'"],
-    ["Incorrect integer value: 'abc' for column 'age' at row 1", "Incorrect integer value: '?' for column 'age' at row 1"],
-    ["Data too long for column 'name' at row 1", "Data too long for column 'name' at row 1"],
-    ["You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'secret', 'x')' at line 1", null],
-    ["SQLSTATE[23505]: Unique violation: 7 ERROR:  duplicate key value violates unique constraint \"users_email_key\"\nDETAIL:  Key (email)=(mario@example.com) already exists.", 'Unique violation: duplicate key value violates unique constraint "users_email_key"'],
-    ["SQLSTATE[23502]: Not null violation: 7 ERROR:  null value in column \"name\" of relation \"users\" violates not-null constraint\nDETAIL:  Failing row contains (5, mario@example.com, null).", 'Not null violation: null value in column "name" of relation "users" violates not-null constraint'],
-    ["SQLSTATE[22P02]: Invalid text representation: 7 ERROR:  invalid input syntax for type integer: \"mario@example.com\"\nLINE 1: SELECT * FROM users WHERE id = 'mario@example.com'\n                                       ^", 'Invalid text representation: invalid input syntax for type integer: "?"'],
-    ["Unterminated 'mario@example.com", "Unterminated '?'"],
+    // MySQL / MariaDB
+    ["Duplicate entry 'mario@example.com' for key 'users.email_UNIQUE'", "duplicate entry for key 'users.email_UNIQUE'"],
+    ["Incorrect integer value: 'abc' for column 'age' at row 1", "incorrect value for column 'age'"],
+    ["Incorrect integer value: 'abc' for column `it`.`m`.`age` at row 1", "incorrect value for column 'age'"],
+    ["Data too long for column 'name' at row 1", "data too long for column 'name'"],
+    ["Column 'name' cannot be null", "column 'name' cannot be null"],
+    ["You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '$S' at line 1", 'SQL syntax error'],
+    ["Cannot add or update a child row: a foreign key constraint fails (`it`.`lines`, CONSTRAINT `fk_order` FOREIGN KEY (`id_order`) REFERENCES `orders` (`id`))", "foreign key constraint 'fk_order' fails (child row)"],
+    // value imitating the format: the identifier is the one written last by the server
+    ["Duplicate entry '$S' for key 'leak' for key 'users.email'", "duplicate entry for key 'users.email'"],
+    // value with quotes, newlines and a fake suffix
+    ["Duplicate entry 'a'' or \"x\"\n$S' for key 'u.e'", "duplicate entry for key 'u.e'"],
+    // PostgreSQL via PDO
+    ["SQLSTATE[23505]: Unique violation: 7 ERROR:  duplicate key value violates unique constraint \"users_email_key\"\nDETAIL:  Key (email)=($S) already exists.", "duplicate key violates unique constraint 'users_email_key'"],
+    // DETAIL continuation: value with newlines (Codex P1)
+    ["SQLSTATE[23505]: Unique violation: 7 ERROR:  duplicate key value violates unique constraint \"users_email_key\"\nDETAIL:  Key (email)=(line1\n$S\nline3) already exists.", "duplicate key violates unique constraint 'users_email_key'"],
+    ["SQLSTATE[23502]: Not null violation: 7 ERROR:  null value in column \"name\" of relation \"users\" violates not-null constraint\nDETAIL:  Failing row contains (5, $S, null).", "null value in column 'name' of 'users' violates not-null constraint"],
+    ["SQLSTATE[22P02]: Invalid text representation: 7 ERROR:  invalid input syntax for type integer: \"$S\"\nLINE 1: SELECT * FROM users WHERE id = '$S'\n                                       ^", 'invalid input syntax for type integer'],
+    // value with an inner double quote (Codex P1)
+    ["SQLSTATE[22P02]: Invalid text representation: 7 ERROR:  invalid input syntax for type integer: \"a\"\" $S\"", 'invalid input syntax for type integer'],
+    ["SQLSTATE[42601]: Syntax error: 7 ERROR:  syntax error at or near \"$S\"\nLINE 1: ...", 'syntax error'],
+    ["SQLSTATE[22001]: String data, right truncated: 7 ERROR:  value too long for type character varying(50)", 'value too long for type character varying(50)'],
+    ["SQLSTATE[40P01]: Deadlock detected: 7 ERROR:  deadlock detected\nDETAIL:  Process 1 waits for ShareLock", 'deadlock detected, transaction rolled back by the server'],
+    // unknown formats: never the text, only the SQLSTATE description
+    ["SQLSTATE[23514]: Check violation: 7 ERROR:  some future message with $S inside", 'check violation'],
+    ["SQLSTATE[22023]: Invalid parameter value: 7 ERROR:  weird \"$S\"", 'data exception'],
+    ["Something unexpected: $S", 'database error'],
 ];
 foreach ($cases as $i => [$in, $expected]) {
     $got = DbQueryException::sanitize($in);
-    if ($expected === null) {
-        check("sanitize #$i: no value", str_contains($got, 'secret'), false);
-    } else {
-        check("sanitize #$i", $got, $expected);
-    }
+    check("sanitize #$i", $got, $expected);
+    check("sanitize #$i: no sentinel", leaks($got), false);
 }
+check('sanitize: SQLSTATE fallback from explicit code', DbQueryException::sanitize("Unknown thing '$S'", '23000', '1452'), 'integrity constraint violation');
 
 @unlink($logFile);
 echo $failures === 0 ? "\nAll tests passed.\n" : "\n{$failures} test(s) failed.\n";

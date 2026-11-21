@@ -5,12 +5,15 @@ namespace ottimis\phplibs;
 use mysqli;
 use mysqli_result;
 use ottimis\phplibs\Interfaces\DatabaseInterface;
+use ottimis\phplibs\Interfaces\TransactionAwareInterface;
 use ottimis\phplibs\Traits\SessionTimezone;
+use ottimis\phplibs\Traits\TransactionState;
 use RuntimeException;
 
-class dataBase implements DatabaseInterface
+class dataBase implements DatabaseInterface, TransactionAwareInterface
 {
     use SessionTimezone;
+    use TransactionState;
 
     private static array $instances = [];
     protected string $host = '';
@@ -129,77 +132,55 @@ class dataBase implements DatabaseInterface
         return (mysqli_error($this->conn));
     }
 
-    /**
-     * Start a db transaction and return mysqli_begin_transaction() result
-     *
-     * @return void
+    /*
+     * startTransaction() / commitTransaction() / rollbackTransaction() vengono
+     * da Traits\TransactionState: fuori da Utils::transaction() fanno quello che
+     * hanno sempre fatto; dentro, si uniscono alla transazione gestita.
      */
-    public function startTransaction(): void
+
+    protected function realBegin(): void
     {
-        // Dentro Utils::transaction() si unisce alla transazione aperta: un BEGIN
-        // annidato su MySQL farebbe commit implicito di quella in corso.
-        if (TransactionScope::isActive($this)) {
-            return;
-        }
         mysqli_begin_transaction($this->conn);
     }
 
-    /**
-     * Commits the current transaction and return mysqli_commit() result
-     *
-     * @return void
-     */
-    public function commitTransaction(): void
+    protected function realCommit(): bool
     {
-        // Dentro Utils::transaction() il commit lo fa la transaction() più esterna.
-        if (TransactionScope::isActive($this)) {
-            return;
-        }
-        mysqli_commit($this->conn);
+        return mysqli_commit($this->conn);
     }
 
-    /**
-     * Rolls back current transaction and return mysqli_rollback() result
-     *
-     * @return void
-     */
-    public function rollbackTransaction(): void
+    protected function realRollback(): void
     {
-        // Dentro Utils::transaction(): marca la transazione, la transaction()
-        // più esterna farà rollback e lancerà.
-        if (TransactionScope::isActive($this)) {
-            TransactionScope::markRollbackOnly($this);
-            return;
-        }
         mysqli_rollback($this->conn);
     }
 
     /**
      * Performs a query on the database and return mysqli_query() result
      *
+     * Dentro Utils::transaction() una query fallita lancia DbQueryException
+     * (anche con mysqli_report spento) e condanna la transazione; con una
+     * transazione condannata ogni query viene rifiutata.
+     *
      * @param string $sql
      * @return mysqli_result|bool
      */
     public function query(string $sql): mysqli_result|bool
     {
-        if (!TransactionScope::isActive($this)) {
+        $this->guardQuery($sql);
+        if (!$this->isManaged()) {
             $this->result = mysqli_query($this->conn, $sql);
             return $this->result;
         }
 
-        // Dentro Utils::transaction() ogni query fallita lancia DbQueryException
-        // (senza valori nel messaggio), sia con mysqli_report attivo (default
-        // PHP 8.1+, mysqli_sql_exception) sia con il report spento (false).
         try {
             $this->result = mysqli_query($this->conn, $sql);
         } catch (\mysqli_sql_exception $e) {
             $this->result = false;
-            TransactionScope::markRollbackOnly($this);
+            $this->markRollbackOnly('a query failed');
             throw DbQueryException::fromThrowable($e, sql: $sql);
         }
         if ($this->result === false) {
             [$code, $state] = $this->lastErrorCodes();
-            TransactionScope::markRollbackOnly($this);
+            $this->markRollbackOnly('a query failed');
             throw DbQueryException::fromError($this->error(), $code, $state, sql: $sql);
         }
         return $this->result;
@@ -224,6 +205,7 @@ class dataBase implements DatabaseInterface
      */
     public function multi_query(string $sql): mysqli_result|bool
     {
+        $this->guardQuery($sql);
         return mysqli_multi_query($this->conn, $sql);
     }
 
