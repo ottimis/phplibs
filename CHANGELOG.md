@@ -1,5 +1,23 @@
 # Changelog
 
+## [9.3.2] - 2026-12-22
+
+Nessuna modifica al codice della libreria: completa la 9.3.1 sulle dipendenze indirette.
+
+### Security
+
+- **Versioni vulnerabili delle dipendenze indirette escluse con `conflict`** in `composer.json`. La libreria non le richiede direttamente (arrivano da `aws/aws-sdk-php` e `zircote/swagger-php`), quindi il minimo si alza vietando gli intervalli con advisory aperte:
+  - `guzzlehttp/guzzle` `<7.19.1` e `8.0.0`–`8.8.0` (12 advisory: header `Proxy` usato come proxy HTTP, aggiramento dei controlli sull'host, credenziali del proxy inviate all'origine, cookie)
+  - `guzzlehttp/psr7` `<2.13.4` (host confusion)
+  - `mtdowling/jmespath.php` `<2.9.4` (esecuzione di codice locale dalla cache condivisa)
+  - `symfony/yaml` e `symfony/filesystem` sotto `5.4.56`, `6.4.50`, `7.4.23`, `8.1.11` (DoS del parser YAML, path che escono dalla directory base)
+
+### Cosa cambia per i progetti
+
+- Aggiornando la libreria, Composer porta anche questi pacchetti a una versione corretta; se un progetto li blocca a una versione vulnerabile con un proprio vincolo, `composer update` si ferma con un conflitto invece di installarla.
+- Nessun salto di major imposto: Guzzle 7 resta ammesso (da `7.19.1`).
+- Quando esce una nuova advisory su uno di questi pacchetti si aggiorna l'intervallo qui; verifica: `composer audit` (oggi senza segnalazioni sul lock della libreria).
+
 ## [9.3.1] - 2026-12-22
 
 Nessuna modifica al codice della libreria: solo vincoli delle dipendenze, per portare i progetti su versioni corrette dal punto di vista della sicurezza.

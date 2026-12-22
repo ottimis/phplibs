@@ -8,7 +8,7 @@ Il dettaglio di ogni modifica si documenta qui (o nel README/CHANGELOG). La sezi
 
 ## Project Overview
 
-**ottimis/phplibs** is a PHP library (v9.3.1) providing tools for building RESTful APIs with Slim Framework. It includes database abstraction (MySQL + PostgreSQL), routing, validation, logging, email, HTTP utilities, and pgvector support.
+**ottimis/phplibs** is a PHP library (v9.3.2) providing tools for building RESTful APIs with Slim Framework. It includes database abstraction (MySQL + PostgreSQL), routing, validation, logging, email, HTTP utilities, and pgvector support.
 
 - **Namespace**: `ottimis\phplibs`
 - **PHP Version**: 8.4+

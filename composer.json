@@ -1,6 +1,6 @@
 {
   "name": "ottimis/phplibs",
-  "version": "9.3.1",
+  "version": "9.3.2",
   "keywords": [
     "release",
     "official",
@@ -30,6 +30,13 @@
     "ext-mysqli": "*",
     "ext-pdo": "*",
     "sentry/sentry": "^4.0"
+  },
+  "conflict": {
+    "guzzlehttp/guzzle": "<7.19.1 || >=8.0.0 <8.8.1",
+    "guzzlehttp/psr7": "<2.13.4",
+    "mtdowling/jmespath.php": "<2.9.4",
+    "symfony/filesystem": "<5.4.56 || >=6.0.0 <6.4.50 || >=7.0.0 <7.4.23 || >=8.0.0 <8.1.11",
+    "symfony/yaml": "<5.4.56 || >=6.0.0 <6.4.50 || >=7.0.0 <7.4.23 || >=8.0.0 <8.1.11"
   },
   "suggest": {
     "graylog2/gelf-php": "~2.0.1",
