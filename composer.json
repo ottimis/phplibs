@@ -1,6 +1,6 @@
 {
   "name": "ottimis/phplibs",
-  "version": "9.3.0",
+  "version": "9.3.1",
   "keywords": [
     "release",
     "official",
@@ -19,14 +19,14 @@
     "aws/aws-sdk-php": "^3.330.2",
     "firebase/php-jwt": "^v7.0.3",
     "egulias/email-validator": "^4.0.2",
-    "slim/slim": "4.15.2",
-    "slim/psr7": "^1.7.0",
+    "slim/slim": "^4.16.3",
+    "slim/psr7": "^1.9.0",
     "php": "^8.4",
     "ext-gd": "*",
     "ext-curl": "*",
     "graylog2/gelf-php": "^2.0",
     "zircote/swagger-php": "^6.1.2",
-    "smarty/smarty": ">=v5.4.3",
+    "smarty/smarty": "^5.9.5",
     "ext-mysqli": "*",
     "ext-pdo": "*",
     "sentry/sentry": "^4.0"

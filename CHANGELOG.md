@@ -1,5 +1,22 @@
 # Changelog
 
+## [9.3.1] - 2026-12-22
+
+Nessuna modifica al codice della libreria: solo vincoli delle dipendenze, per portare i progetti su versioni corrette dal punto di vista della sicurezza.
+
+### Security
+
+- **`slim/slim` da `4.15.2` (versione esatta) a `^4.16.3`**. La versione esatta obbligava ogni progetto a restare su una Slim con quattro advisory aperte: DoS dal parsing dei body XML (GHSA-jjw6-p6v3-7mc7, GHSA-h797-3cr3-pc3x, high), aggiramento dei vincoli di rotta con doppia percent-decodifica (GHSA-h377-p8x2-prf9), override `_METHOD` verso metodi sicuri. Con il vincolo `^` le prossime patch di Slim 4 arrivano con un `composer update` del progetto, senza aspettare una release della libreria.
+- **`slim/psr7` da `^1.7.0` a `^1.9.0`** (normalizzazione dei nomi degli header, host confusion in `Uri`, CPU esponenziale sugli upload annidati, attributi iniettabili in `Set-Cookie`).
+- **`smarty/smarty` da `>=v5.4.3` a `^5.9.5`** (iniezione di codice PHP nei file di cache e via `$smarty.const`, bypass di `{strip}`, uscita dalla sandbox). Il vincolo ora ha anche un limite superiore: niente Smarty 6 senza una release della libreria.
+
+### Cosa cambia per i progetti
+
+- Gli argomenti di rotta non vengono più decodificati due volte: `/items/%2532` non corrisponde più a `{id:[0-9]+}`. Un progetto che contava sulla doppia decodifica (valori con `%` letterale nel path) va verificato.
+- `_METHOD` nel body non può più trasformare una POST in GET/HEAD/OPTIONS (solo con `MethodOverrideMiddleware`).
+- I body XML con DOCTYPE che dichiara entità o default di attributi vengono rifiutati (`getParsedBody()` = `null`); il parsing XML richiede `ext-dom`.
+- Restano a carico del `composer update` di ogni progetto le dipendenze indirette con advisory aperte, che la libreria non vincola: `guzzlehttp/guzzle`, `guzzlehttp/psr7`, `mtdowling/jmespath.php`, `symfony/filesystem` (da `aws/aws-sdk-php`) e `symfony/yaml` (da `zircote/swagger-php`). Verifica: `composer audit`.
+
 ## [9.3.0] - 2026-12-22
 
 Nessun breaking change: con soli scalari nel `$where` `upsert()` genera la stessa SQL di prima; nessuna firma cambia. Contratto: `_shared/api/phplibs-9.3.0-upsert-update-in.md`.
