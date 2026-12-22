@@ -4,11 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Importante
 
-Dopo modifiche funzionali o sostanziali (nuovi metodi, cambio firma, deprecazioni, nuove classi), aggiornare anche la sezione `phplibs` in `/Users/mmoriani/CLAUDE.md` per mantenere il contesto globale allineato.
+Il dettaglio di ogni modifica si documenta qui (o nel README/CHANGELOG). La sezione `phplibs` di `/Users/mmoriani/CLAUDE.md` si aggiorna **solo se cambia una regola, un default o una versione che quel file cita**, sostituendo la riga esistente invece di aggiungerne: non è un changelog.
 
 ## Project Overview
 
-**ottimis/phplibs** is a PHP library (v9.1.0) providing tools for building RESTful APIs with Slim Framework. It includes database abstraction (MySQL + PostgreSQL), routing, validation, logging, email, HTTP utilities, and pgvector support.
+**ottimis/phplibs** is a PHP library (v9.3.0) providing tools for building RESTful APIs with Slim Framework. It includes database abstraction (MySQL + PostgreSQL), routing, validation, logging, email, HTTP utilities, and pgvector support.
 
 - **Namespace**: `ottimis\phplibs`
 - **PHP Version**: 8.4+
@@ -63,6 +63,7 @@ while ($row = $db->fetchassoc($res1)) {
 - **`OGMail`** - Email via SMTP (PHPMailer) or AWS SES. v9.0.0+: ogni invio passa da `MailGuard` (vedi sezione OGMail / MailGuard)
 - **`ClientIp`** - v9.1.0+: IP del client dietro proxy (vedi sezione ClientIp). Unico modo ammesso per rate limit/allowlist per IP
 - **`DbQueryException`** - v9.1.0+: query fallita dentro `transaction()` (o con `DB_STRICT_WRITES`); messaggio senza valori
+- **`NativeTypes`** - v9.2.0+: cast dai metadati del risultato per `DB_NATIVE_TYPES` (vedi sezione `json()`)
 
 ### Environment Variables
 
@@ -94,6 +95,7 @@ Database:
 - `SQL_MODE` / `SQL_MODE_LEGACY` — `sql_mode` di sessione (solo MySQL); `SQL_MODE_LEGACY=true` azzera il sql_mode
 - Multi-db: `DB_HOST_{name}`, `DB_USER_{name}`, etc.
 - `DB_STRICT_WRITES` — `true`: `upsert()`/`upsertMany()` lanciano `DbQueryException` anche fuori da `transaction()` (v9.1.0+, default spento)
+- `DB_NATIVE_TYPES` — `true`: i fetch di `dataBase`/`dataBasePgsql` restituiscono il tipo della colonna e `json()` non converte (v9.2.0+, default spento; vedi sezione `json()`)
 
 Rete:
 - `TRUSTED_PROXIES` — CIDR/IP (virgola, IPv4/IPv6) dei proxy fidati per `ClientIp`; **sostituisce** il default (loopback, privati, `100.64.0.0/10`, link-local); vuota = nessuno fidato (v9.1.0+)
@@ -393,7 +395,15 @@ $result = $utils->upsert(UPSERT_MODE::UPDATE, "users",
     ["status" => "inactive"],
     ["id" => 1, "tenant_id" => 5]   // WHERE id = 1 AND tenant_id = 5
 );
+
+// UPDATE di più righe (v9.3.0+): Utils::in() diventa IN (...)
+$result = $utils->upsert(UPSERT_MODE::UPDATE, "users",
+    ["status" => "inactive"],
+    ["id" => Utils::in([3, 7, 9]), "tenant_id" => 5]   // WHERE id IN ('3', '7', '9') AND tenant_id = 5
+);
 ```
+
+**`IN` nel where di UPDATE (v9.3.0+)**: solo `=` (scalari) e `IN` (`Utils::in([...])`, che restituisce un `WhereIn`). **Un array nudo nel where è un errore senza query, mai un `IN`**: un array può arrivare dall'input (body JSON, `?id[]=…`), un `WhereIn` no, quindi non rimuovere mai questa distinzione. `Utils::in()` vale solo qui (`select()` usa `"operator" => "IN"`). Elementi solo scalari non null (altrimenti errore senza query). **Lista vuota = nessuna query**, `success: 1`, `affectedRows: 0`. Oltre 1000 valori una query per blocco, `affectedRows` sommato: atomicità solo dentro `transaction()`, fuori su errore c'è `failedChunk` e i blocchi precedenti restano scritti; con liste lunghe non aggiornare una colonna usata nell'`IN`. Per aggiornare righe esistenti usare questo, non `upsertMany()` (su MySQL strict fallisce con 1364 sulle `NOT NULL` non passate). Contratto: `_shared/api/phplibs-9.3.0-upsert-update-in.md`. Test: `php tests/UpdateInTest.php`, `php tests/UpdateInIntegrationTest.php`.
 
 #### Special Values in upsert()
 
@@ -901,11 +911,9 @@ public function _getId(Request $request, Response $response, array $args): Respo
 }
 ```
 
-- Conversione stringa→numero **value-based** (mai sulle chiavi) e **lossless**, ricorsiva su array annidati:
-  - `int` solo se matcha `^-?(0|[1-9]\d*)$` **e** round-trip esatto (`(string)(int)$v === $v`) → niente zeri iniziali, niente interi fuori dal range PHP;
-  - `float` solo se matcha `^-?(0|[1-9]\d*)\.\d+$`;
-  - altrimenti resta **stringa**. Quindi `"01234567890"`, `"00100"` e i big-int fuori range restano intatti; `id`/prezzi/percentuali diventano numeri. Il bare `"0"` diventa `0` (int): è quasi sempre un flag/contatore (`id_status`, conteggi) e la conversione è lossless.
-- Niente whitelist di chiavi (protezione puramente sul valore). Serializza con `JSON_THROW_ON_ERROR`.
+- **Flag spento (default)**: conversione stringa→numero **value-based** (mai sulle chiavi) e **lossless**, ricorsiva su array annidati (`numerify()`): `int` se matcha `^-?(0|[1-9]\d*)$` **e** round-trip esatto, `float` se matcha `^-?(0|[1-9]\d*)\.\d+$`, altrimenti stringa. Limite strutturale: guarda solo il valore, quindi un `VARCHAR` `"12345"` diventa numero e `"00100"` no (la stessa colonna cambia tipo da riga a riga).
+- **`DB_NATIVE_TYPES=true` (v9.2.0+)**: il tipo lo dà il database. `dataBase`/`dataBasePgsql` restituiscono da `fetchassoc`/`fetcharray`/`fetchobject` il tipo della colonna del risultato (anche con result passato esplicitamente, quindi anche query raw, `dbSelect()`, `comboList()`) e `json()` serializza senza convertire. Interi → `int` (`BIGINT UNSIGNED` fuori range → stringa), `FLOAT`/`DOUBLE` → `float`, `DECIMAL`/`NUMERIC` → `float` (`int` se senza decimali), testo/date/`JSON` → stringa qualunque contenuto. JSON delle colonne numeriche identico a flag spento. Logica in `NativeTypes`: MySQL mappa da `mysqli_fetch_fields()` per result; PG solo `NUMERIC` (PDO dà già int/float/bool), `getColumnMeta()` chiamata solo per colonne con valori di forma numerica perché esegue query di catalogo. Con il flag acceso: confronti stretti `=== "1"` sui risultati vanno rivisti, valori in `OGCache` scritti prima restano stringhe fino al TTL, `OGPdo`/`PdoConnect`/`PSQL`/`PdoOA` non castano (e `json()` non li converte più). Contratto: `_shared/api/phplibs-9.2.0-db-native-types.md`. Test: `php tests/NativeTypesTest.php`; driver reali `IT_MYSQL=... IT_PGSQL=... php tests/NativeTypesIntegrationTest.php`.
+- Niente whitelist di chiavi. Serializza con `JSON_THROW_ON_ERROR`.
 
 ### Controller method naming
 

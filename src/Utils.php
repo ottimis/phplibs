@@ -242,6 +242,22 @@ class Utils
         }
         $mergedValues = implode(", ", $mergedAr);
 
+        // v9.3.0+: Utils::in([...]) nel where di UPDATE diventa IN (...). Un array
+        // nudo no: può arrivare dall'input (body JSON, ?id[]=...) e non deve poter
+        // trasformare un "=" in un IN.
+        if ($mode === UPSERT_MODE::UPDATE) {
+            $hasIn = false;
+            foreach ($fieldWhere as $k => $v) {
+                if (is_array($v)) {
+                    return $this->invalidWhere($table, array_keys($ar), "where '$k': array not allowed, use Utils::in() for IN");
+                }
+                $hasIn = $hasIn || $v instanceof WhereIn;
+            }
+            if ($hasIn) {
+                return $this->updateIn($table, array_keys($ar), $mergedValues, $fieldWhere);
+            }
+        }
+
         try {
             if ($mode === UPSERT_MODE::INSERT) {
                 $columns = implode(", ", array_keys($ar));
@@ -294,6 +310,133 @@ class Utils
         }
         $ret['success'] = 0;
         $ret['error'] = $publicError;
+        return $ret;
+    }
+
+    /**
+     * Lista di valori per IN (...) nel where di upsert(UPSERT_MODE::UPDATE, ...)
+     * (v9.3.0+): ['id' => Utils::in([3, 7, 9])] → WHERE id IN ('3', '7', '9').
+     * Vale solo lì: select() usa ["operator" => "IN", "value" => [...]].
+     */
+    public static function in(array $values): WhereIn
+    {
+        return new WhereIn($values);
+    }
+
+    /**
+     * Where di UPDATE non valido: errore senza query. Lancia dentro
+     * transaction() o con DB_STRICT_WRITES, altrimenti success 0. Il messaggio
+     * contiene solo nomi (tabella, colonne, chiave del where), mai valori.
+     *
+     * @param list<string> $columns colonne del SET
+     */
+    private function invalidWhere(string $table, array $columns, string $detail): array
+    {
+        $e = new DbQueryException('UPDATE', $table, $columns, detail: $detail);
+        $this->Log->error($e->getMessage(), "DBSQL");
+        if ($this->throwsOnFailure(true)) {
+            $this->doomManaged();
+            throw $e;
+        }
+        return ['success' => 0, 'error' => $e->getMessage(), 'sql' => '', 'affectedRows' => 0, 'id' => 0];
+    }
+
+    /** Valori al massimo per ogni IN (...) di upsert() UPDATE; oltre si va a blocchi. */
+    private const UPDATE_IN_CHUNK = 1000;
+
+    /**
+     * UPDATE di upsert() con almeno un Utils::in() nel where: la lista diventa
+     * IN (...), gli scalari restano "=" con lo stesso escaping.
+     *
+     * - Elementi: solo scalari non null (stesso escaping degli scalari del
+     *   where), duplicati rimossi; altrimenti errore senza query.
+     * - Lista vuota: nessuna riga da aggiornare, nessuna query, successo con
+     *   affectedRows 0. Mai IN () né un UPDATE senza filtro.
+     * - Più di UPDATE_IN_CHUNK valori: una query per blocco (con più liste, una
+     *   per combinazione di blocchi), affectedRows sommati. I blocchi sono
+     *   query separate: l'atomicità è quella di transaction(); fuori, su errore
+     *   i blocchi precedenti restano scritti (failedChunk).
+     *
+     * @param list<string> $columns colonne del SET (solo per il log)
+     */
+    private function updateIn(string $table, array $columns, string $mergedValues, array $fieldWhere): array
+    {
+        $db = $this->dataBase;
+        $ret = ['sql' => '', 'affectedRows' => 0, 'id' => 0, 'success' => 1];
+
+        $conds = [];
+        $lists = [];
+        $empty = false;
+        foreach ($fieldWhere as $k => $v) {
+            if (!$v instanceof WhereIn) {
+                $conds[$k] = "$k = '" . $db->real_escape_string($v) . "'";
+                continue;
+            }
+            $quoted = [];
+            foreach ($v->values as $item) {
+                if ($item === null || !is_scalar($item)) {
+                    return $this->invalidWhere($table, $columns, "where '$k': IN accepts only non-null scalar values");
+                }
+                $quoted["'" . $db->real_escape_string((string)$item) . "'"] = true;
+            }
+            $empty = $empty || $quoted === [];
+            $lists[$k] = array_chunk(array_keys($quoted), self::UPDATE_IN_CHUNK);
+        }
+        if ($empty) {
+            return $ret;
+        }
+
+        // Combinazioni dei blocchi: ogni riga corrisponde a una sola combinazione
+        $blocks = [[]];
+        foreach ($lists as $k => $chunks) {
+            $next = [];
+            foreach ($blocks as $block) {
+                foreach ($chunks as $chunk) {
+                    $next[] = $block + [$k => "$k IN (" . implode(', ', $chunk) . ")"];
+                }
+            }
+            $blocks = $next;
+        }
+
+        $chunked = count($blocks) > 1;
+        foreach ($blocks as $i => $block) {
+            $where = [];
+            foreach (array_keys($fieldWhere) as $k) {
+                $where[] = $conds[$k] ?? $block[$k];
+            }
+            $sql = sprintf("UPDATE %s SET %s WHERE %s", $table, $mergedValues, implode(" AND ", $where));
+            $ret['sql'] = $sql;
+
+            $exception = null;
+            $failed = false;
+            try {
+                if (!$db->query($sql)) {
+                    $failed = true;
+                    // Formato storico: quello che restituisce error() dell'adapter, senza conversioni
+                    $publicError = $db->error();
+                }
+            } catch (Exception $exception) {
+                $failed = true;
+                $publicError = $exception->getMessage();
+            }
+            if ($failed) {
+                $e = $this->queryFailure($exception, 'UPDATE', $table, $columns, $sql, "DBSQL", extra: $chunked ? ['chunk' => $i] : []);
+                if ($this->throwsOnFailure(true)) {
+                    $this->doomManaged();
+                    throw $e;
+                }
+                $ret['success'] = 0;
+                $ret['error'] = $publicError;
+                if ($chunked) {
+                    $ret['failedChunk'] = $i;
+                }
+                return $ret;
+            }
+
+            $ret['affectedRows'] += (int)$db->affectedRows();
+            $ret['id'] = $db->insert_id();
+        }
+
         return $ret;
     }
 

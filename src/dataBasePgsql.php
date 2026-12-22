@@ -25,6 +25,8 @@ class dataBasePgsql implements DatabaseInterface, TransactionAwareInterface
     protected ?PDO $conn = null;
     protected PDOStatement|bool|null $result = null;
     protected ?int $lastInsertId = null;
+    /** @var \WeakMap<PDOStatement, NativeTypes|false>|null tipi nativi per result (DB_NATIVE_TYPES) */
+    private ?\WeakMap $ntResults = null;
 
     public function __construct(string $dbname = "default")
     {
@@ -106,7 +108,7 @@ class dataBasePgsql implements DatabaseInterface, TransactionAwareInterface
         if (!$r) {
             return false;
         }
-        return $r->fetch(PDO::FETCH_ASSOC) ?: null;
+        return $this->ntRow($r, $r->fetch(PDO::FETCH_ASSOC) ?: null);
     }
 
     /**
@@ -122,7 +124,7 @@ class dataBasePgsql implements DatabaseInterface, TransactionAwareInterface
         if (!$r) {
             return false;
         }
-        return $r->fetch(PDO::FETCH_BOTH) ?: null;
+        return $this->ntRow($r, $r->fetch(PDO::FETCH_BOTH) ?: null, true);
     }
 
     /**
@@ -138,7 +140,26 @@ class dataBasePgsql implements DatabaseInterface, TransactionAwareInterface
         if (!$r) {
             return false;
         }
-        return $r->fetch(PDO::FETCH_OBJ) ?: null;
+        return $this->ntRow($r, $r->fetch(PDO::FETCH_OBJ) ?: null);
+    }
+
+    /**
+     * DB_NATIVE_TYPES: PDO dà già int/float/bool nativi, resta stringa NUMERIC.
+     * Lo stato dei tipi è legato al singolo result (anche passato esplicitamente);
+     * getColumnMeta() (una query di catalogo per colonna) si chiama solo per le
+     * colonne con valori di forma numerica. Flag spento: riga invariata.
+     */
+    private function ntRow(mixed $r, mixed $row, bool $both = false): mixed
+    {
+        if (!$row || !($r instanceof PDOStatement)) {
+            return $row;
+        }
+        $this->ntResults ??= new \WeakMap();
+        if (!isset($this->ntResults[$r])) {
+            $this->ntResults[$r] = NativeTypes::enabled() ? NativeTypes::forPgsql($r->columnCount()) : false;
+        }
+        $types = $this->ntResults[$r];
+        return $types === false ? $row : $types->castRow($row, $both, $r);
     }
 
     /**

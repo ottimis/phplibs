@@ -86,6 +86,10 @@ class RouteController
      * diventa numero SOLO se la sua forma è canonica e il round-trip è esatto
      * (vedi numerify()). Niente whitelist di chiavi.
      *
+     * Con DB_NATIVE_TYPES=true (v9.2.0+) i tipi arrivano già dal database
+     * (vedi NativeTypes) e qui non si converte nulla: una stringa resta stringa,
+     * anche se fatta di sole cifre.
+     *
      * Un fallimento di serializzazione (UTF-8 malformato, ricorsione, risorse)
      * è un errore non recuperabile del payload: viene rilanciato come
      * RuntimeException (unchecked) così i controller non devono dichiarare/gestire
@@ -94,7 +98,8 @@ class RouteController
     protected function json(ResponseInterface $response, mixed $data, int $status = 200): ResponseInterface
     {
         try {
-            $json = json_encode(self::numerify($data), JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            $payload = NativeTypes::enabled() ? $data : self::numerify($data);
+            $json = json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         } catch (\JsonException $e) {
             throw new \RuntimeException('Serializzazione JSON della response fallita: ' . $e->getMessage(), 0, $e);
         }

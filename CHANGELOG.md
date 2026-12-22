@@ -1,5 +1,38 @@
 # Changelog
 
+## [9.3.0] - 2026-12-22
+
+Nessun breaking change: con soli scalari nel `$where` `upsert()` genera la stessa SQL di prima; nessuna firma cambia. Contratto: `_shared/api/phplibs-9.3.0-upsert-update-in.md`.
+
+### Added
+
+- **`upsert(UPSERT_MODE::UPDATE, …)`: `Utils::in([...])` nel `$where` diventa `IN (…)`** (`['id' => Utils::in([3, 7, 9])]` → `WHERE id IN ('3', '7', '9')`), anche insieme a scalari (`=`). Aggiorna un insieme di righe con una query, senza `upsert()` in ciclo e senza `upsertMany()` su righe esistenti (che su MySQL/MariaDB in strict mode fallisce con 1364 sulle colonne `NOT NULL` non passate).
+  - `Utils::in(array $values)` restituisce un `ottimis\phplibs\WhereIn` (final). **Un array nudo nel `$where` non diventa mai `IN`**: è un errore senza query (prima era un `TypeError`). Un array può arrivare dall'input (body JSON, `?id[]=1&id[]=2`), un `WhereIn` no: un valore di input non può trasformare un `=` in un `IN`.
+  - Elementi: solo scalari non null, stesso escaping degli scalari, duplicati rimossi; `null`/array/oggetti → errore senza query (`success: 0`, o `DbQueryException` dentro `transaction()`/con `DB_STRICT_WRITES`).
+  - Lista vuota → nessuna query, `success: 1`, `affectedRows: 0`, `sql: ''`. Mai `IN ()` né UPDATE senza filtro.
+  - Oltre 1000 valori: una query per blocco (con più liste lunghe, per combinazione di blocchi), `affectedRows` sommato, `sql` = ultima query. Atomicità tra blocchi solo dentro `transaction()`; fuori, su errore i blocchi precedenti restano scritti e il risultato ha `failedChunk`.
+  - Errori e log come l'UPDATE esistente (log senza valori, `sql`/`error` nel risultato). MySQL/MariaDB e PostgreSQL.
+- Test: `php tests/UpdateInTest.php` (senza DB), `php tests/UpdateInIntegrationTest.php` (MySQL 8.4, MariaDB 11, PostgreSQL 17 via `IT_MYSQL`/`IT_PGSQL`).
+
+## [9.2.0] - 2026-12-02
+
+Mai taggata da sola: rilasciata insieme alla 9.3.0 (il primo tag che la contiene è `9.3.0`).
+
+Nessun breaking change: tutto dietro il flag `DB_NATIVE_TYPES`, spento di default. A flag spento i fetch restituiscono gli stessi tipi della 9.1.0 e `json()` converte come prima. Nessuna firma pubblica o protetta esistente cambia (`php tests/CompatibilityTest.php`). Contratto: `_shared/api/phplibs-9.2.0-db-native-types.md`.
+
+### Added
+
+- **`DB_NATIVE_TYPES=true`** (letta con `Env::flag()`, un solo flag globale): `dataBase` (MySQL/MariaDB) e `dataBasePgsql` restituiscono da `fetchassoc()`/`fetcharray()`/`fetchobject()` valori con il tipo della colonna del risultato (alias, join, aggregati, espressioni), anche con il result passato esplicitamente; vale quindi per `select()`, `dbSelect()`, `comboList()` e per le query raw. Interi (`TINYINT`…`BIGINT`, `YEAR`, `BIT`, PG `int2/4/8`, `oid`) → `int`, `BIGINT UNSIGNED` fuori range → `string`; `FLOAT`/`DOUBLE` → `float`; `DECIMAL`/`NUMERIC` → `float` (`int` senza parte decimale, `string` se intero fuori range o `NaN`); testo, date, `JSON` e tutto il resto → `string` qualunque sia il contenuto; `NULL` → `null`; `boolean` PG → `bool`.
+- Con il flag acceso **`RouteController::json()` non converte più**: serializza i tipi come arrivano, quindi una colonna `VARCHAR` con `"12345"`/`"20100"` resta stringa (prima diventava numero, mentre `"00100"` restava stringa: la stessa colonna cambiava tipo da riga a riga). Per le colonne numeriche il JSON è identico byte per byte a quello a flag spento (`DECIMAL` `10.00` → `10`, `19.90` → `19.9`, `SUM`/`COUNT`, `BIGINT` ai limiti); unica differenza: un `DOUBLE` MySQL scritto dal server in notazione esponenziale (`1e20`) esce come numero invece che come stringa.
+- **`ottimis\phplibs\NativeTypes`** (final): la logica di cast dai metadati, un'istanza per result. MySQL: mappa da `mysqli_fetch_fields()` una volta per result (non si usa `MYSQLI_OPT_INT_AND_FLOAT_NATIVE`: lascia `YEAR` stringa e restituisce i `DOUBLE` interi come `5.0`). PostgreSQL: PDO dà già `int`/`float`/`bool`, resta da castare solo `NUMERIC`; dato che `getColumnMeta()` esegue query di catalogo (`pg_class`/`pg_type`) per ogni colonna, il tipo si chiede solo per le colonne in cui compare una stringa di forma numerica, una volta per result.
+- Test: `php tests/NativeTypesTest.php` (senza DB), `php tests/NativeTypesIntegrationTest.php` (MySQL/MariaDB/PostgreSQL reali via `IT_MYSQL`/`IT_PGSQL`, altrimenti skip).
+
+### Limiti noti
+
+- `OGPdo`, `PdoConnect`, `PSQL`, `PdoOA` (es. SQL Server) non castano: con il flag acceso `json()` non converte più nemmeno i loro risultati. Chi li usa per dati serviti con `json()` tiene il flag spento o casta i campi numerici.
+- Costo misurato (PHP 8.5, 50k righe, 4 colonne da castare): ~30 ms in più per il cast.
+- La 10.0.0 accenderà il flag di default e rimuoverà la conversione per valore di `json()`.
+
 ## [9.1.0] - 2026-11-21
 
 Nessun breaking change: senza `transaction()` e senza `DB_STRICT_WRITES` il comportamento e il valore di ritorno di `upsert()`/`upsertMany()`/`select()` e dei metodi `startTransaction()`/`commitTransaction()`/`rollbackTransaction()` non cambiano (anche un BEGIN legacy annidato resta un BEGIN). Nessuna firma pubblica o protetta esistente cambia (verificato per riflessione su tutte le classi rispetto alla 9.0.1): le sottoclassi di `dataBase`/`dataBasePgsql` scritte per la 9.0.1 continuano a caricarsi, anche se hanno metodi con gli stessi nomi degli interni nuovi (che sono `private`), e il campo `error` dei risultati ha lo stesso formato di prima, array compresi per gli adapter che lo restituiscono. Origine: review di sicurezza di un progetto che usa la libreria (scritture fallite in silenzio dentro le transazioni, valori SQL nei log, IP del client falsificabile).

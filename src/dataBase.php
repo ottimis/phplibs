@@ -25,6 +25,8 @@ class dataBase implements DatabaseInterface, TransactionAwareInterface
     protected bool $persistent = false;
     protected mysqli|null $conn = NULL;
     protected mysqli_result|bool $result;
+    /** @var \WeakMap<mysqli_result, NativeTypes|false>|null tipi nativi per result (DB_NATIVE_TYPES) */
+    private ?\WeakMap $ntResults = null;
 
 
     public function __construct($dbname = "default")
@@ -274,7 +276,7 @@ class dataBase implements DatabaseInterface, TransactionAwareInterface
     public function fetchobject(mixed $result = null): object|false|null
     {
         $r = $result ?? $this->result;
-        return mysqli_fetch_object($r);
+        return $this->ntRow($r, mysqli_fetch_object($r));
     }
 
     /**
@@ -287,7 +289,7 @@ class dataBase implements DatabaseInterface, TransactionAwareInterface
     public function fetcharray(mixed $result = null): false|array|null
     {
         $r = $result ?? $this->result;
-        return mysqli_fetch_array($r);
+        return $this->ntRow($r, mysqli_fetch_array($r), true);
     }
 
     /**
@@ -300,7 +302,31 @@ class dataBase implements DatabaseInterface, TransactionAwareInterface
     public function fetchassoc(mixed $result = null): array|false|null
     {
         $r = $result ?? $this->result;
-        return mysqli_fetch_assoc($r);
+        return $this->ntRow($r, mysqli_fetch_assoc($r));
+    }
+
+    /**
+     * DB_NATIVE_TYPES: valori con il tipo della colonna del risultato. La mappa
+     * dei tipi si calcola alla prima fetch di ogni result e resta legata a quel
+     * result (vale anche con il result passato esplicitamente). Flag spento:
+     * riga invariata.
+     */
+    private function ntRow(mixed $r, mixed $row, bool $both = false): mixed
+    {
+        if (!$row || !($r instanceof mysqli_result)) {
+            return $row;
+        }
+        $this->ntResults ??= new \WeakMap();
+        if (!isset($this->ntResults[$r])) {
+            $this->ntResults[$r] = NativeTypes::enabled()
+                ? NativeTypes::forMysql(array_map(
+                    static fn(object $f) => ['name' => $f->name, 'type' => $f->type],
+                    mysqli_fetch_fields($r)
+                ))
+                : false;
+        }
+        $types = $this->ntResults[$r];
+        return $types === false ? $row : $types->castRow($row, $both);
     }
 
     /**
